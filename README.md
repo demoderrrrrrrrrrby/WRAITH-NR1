@@ -3,9 +3,32 @@
 <p align="center"><strong>Oink City &nbsp; / &nbsp; Direct3D 12 &nbsp; / &nbsp; Windows x64</strong></p>
 <p align="center"><a href="renderer/HUSTLER.md">Renderer</a> &nbsp; · &nbsp; <a href="bridge/UPLIFT.md">Neural pass</a> &nbsp; · &nbsp; <a href="overlay/PANEL.md">Overlay</a> &nbsp; · &nbsp; <a href="BENCHMARKS.md">Frame times</a> &nbsp; · &nbsp; <a href="CONTRIBUTING.md">Contribute</a></p>
 
-WRAITH NR1 is a set of source patches for **[HUSTLER Native 18](https://git.gtahub.st/coin_tossing/CoinTosser) by CoinTosser**. The optional neural pass builds on **[GITC Uplift 2.1.0](https://github.com/ghostinthecamera/GITC-Uplift/tree/82db9512097c50057676f134e1bbc45a002764ca) by Hussain Abdullah**. This repository tracks the changes independently so reviewers can compare them against each upstream revision.
+**WRAITH NR1 is built for fast drives through Oink City.** At 135 mph, a car covers nearly ten feet in 50 milliseconds. That’s why we track how long the slowest frames take. Across eight city drives on an RTX 4070 Ti, WRAITH averaged **30.44 real FPS** and kept **all 2,114 measured driving frames under 50 ms**. The slowest took 46.03 ms.
 
-The renderer batches resource barriers and reuses ray tracing geometry. After reconstruction, it can pass a linear HDR image and motion vectors directly to a D3D12 module. On supported surfaces the decoder writes the result back in place, saving a full image copy. The original copy path remains available for other formats.
+WRAITH builds on **[HUSTLER Native 18](https://git.gtahub.st/coin_tossing/CoinTosser) by CoinTosser** and **[GITC Uplift 2.1.0](https://github.com/ghostinthecamera/GITC-Uplift/tree/82db9512097c50057676f134e1bbc45a002764ca) by Hussain Abdullah**. This independent project publishes the changes as source patches.
+
+## What changed on the road
+
+Our early **VIctory** setup targeted 30 FPS with DLSS Performance. In one 98-second stretch, 124 of 2,771 presentation intervals took longer than 50 ms. **Foxhound** exposed another problem in our setup when parts of character faces failed to render. The early runs used different routes and counters, so we use the later matched drives to compare speed.
+
+With **LARP Neo and LMB**, we moved from DLSS Performance to Quality, raised hair and water quality to Ultra and increased the draw scale. We kept those settings for WRAITH’s city test at **3440 × 1440 HDR10** with Ray Reconstruction and 2× frame generation.
+
+| Detail | Local road-test settings |
+| --- | --- |
+| Distant scenery | 125% draw scale |
+| Lighting and shadows | High lighting, directional shadows and local shadows |
+| Hair | Ultra simulation and GPU memory budget |
+| Water and reflections | Ultra reflections, water lighting, simulation, surface waves and tessellation |
+
+## How the renderer cuts work per frame
+
+**HUSTLER with Uplift v5.1** ran the optional neural pass through a ReShade add-on. **Direct NR1** hands the reconstructed HDR image and motion vectors to the pass on the same Direct3D 12 command list. That removes the add-on handoff and the work of restoring its tracked state.
+
+As new streets come into view, the renderer batches resource transitions and reuses eligible ray tracing geometry. On a texture cache miss, it prepares one record for the disk writer. Reading the cache size no longer waits for that writer.
+
+**WRAITH NR1** refines that direct path. Neighboring pixels share HDR samples in 8 × 8 tiles, keeping the same nine filter taps with fewer repeated reads. It retains v5.1’s in-place write on compatible textures, saving a full-image copy.
+
+Across five drives per build, the switch from v5.1 to Direct NR1 raised the measured average from **29.18 to 30.22 real FPS**. On a short stretch of the same ramp above 100 mph, the 99th-percentile frame time fell from **35.73 to 33.88 ms**. [See the matched runs and the separate eight-drive WRAITH test](BENCHMARKS.md).
 
 **Source only.** The public bridge needs a compatible inference provider. It skips the pass without one. The game, shader packs, models, SDKs, saves, executable releases and private configuration are excluded. Start with neural rendering off.
 
@@ -26,7 +49,7 @@ The preview uses **simulated readings**. The click-through panel shows utilizati
 
 ## Testing
 
-A local eight-drive sample recorded **30.44 rendered FPS** with no intervals over 50 ms in 2,114 measured frames. This used an RTX 4070 Ti, ultrawide HDR and an external inference provider. Generated frames are counted separately. See [test conditions and limitations](BENCHMARKS.md) before comparing results. [PortWatch nomination notes](PORTWATCH.md) cover the separate community test.
+Our test car reached **135.5 mph**. Above 100 mph, WRAITH averaged **30.89 real FPS** across 221 frames. Separate counters recorded **60.8 FPS including generated frames** during driving. The graphics settings and external inference provider belong to our local test setup. [Test conditions](BENCHMARKS.md) · [PortWatch nomination notes](PORTWATCH.md)
 
 ## Credits and licenses
 
