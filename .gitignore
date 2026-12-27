@@ -1,0 +1,29 @@
+# Local checkouts and SDKs
+/renderer/*/
+/bridge/*/
+/overlay/obj/
+**/__pycache__/
+*.pyc
+
+# Capture data, compiled output and configuration
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.res
+*.exp
+*.dxil
+*.pack
+*.pipelines
+*.bin
+*.log
+*.ini
+*.csv
+*.sav
+.env*
+/overlay/last-panel*.txt
+/overlay/build-result.json
+/overlay/preview-*.png
+.vs/
+.vscode/

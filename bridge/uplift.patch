@@ -1,0 +1,583 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2700899abdf587656f15a3b67d3e919965d8622b..a0eb9f6e50b2118edd8a4ad5cfa8196d3dfaec8e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -170,18 +170,24 @@ endif()
+ set(UPLIFT_SHADER_OUTPUT "${CMAKE_BINARY_DIR}/generated/shaders")
+ file(MAKE_DIRECTORY "${UPLIFT_SHADER_OUTPUT}")
+ set(UPLIFT_SHADER_HEADERS)
+-foreach(shader IN ITEMS "encode_cs|cs_6_0" "decode_vs|vs_6_0" "decode_ps|ps_6_0" "decode_cs|cs_6_0" "motion_cs|cs_6_0"
++foreach(shader IN ITEMS "encode_cs|cs_6_0" "decode_vs|vs_6_0" "decode_ps|ps_6_0" "decode_cs|cs_6_0" "decode_inplace_cs|cs_6_0" "motion_cs|cs_6_0"
+                         "look_pyramid_cs|cs_6_0" "look_stabilize_cs|cs_6_0" "look_shape_cs|cs_6_0" "resolve_cs|cs_6_0"
+                         "meter_cs|cs_6_0" "faces_cs|cs_6_0" "hud_compose_ps|ps_6_0")
+   string(REPLACE "|" ";" shader_parts "${shader}")
+   list(GET shader_parts 0 shader_name)
+   list(GET shader_parts 1 shader_profile)
++  set(shader_source "${shader_name}")
++  set(shader_options)
++  if(shader_name STREQUAL "decode_inplace_cs")
++    set(shader_source "decode_cs")
++    set(shader_options -DUPLIFT_VK_SOURCE_STORAGE=1)
++  endif()
+   set(shader_header "${UPLIFT_SHADER_OUTPUT}/${shader_name}.h")
+   add_custom_command(
+     OUTPUT "${shader_header}"
+-    COMMAND "${UPLIFT_DXC}" -nologo -HV 2021 -T ${shader_profile} -E main -O3 -WX
+-            -Fh "${shader_header}" -Vn g_${shader_name} "${CMAKE_SOURCE_DIR}/shaders/${shader_name}.hlsl"
+-    DEPENDS "${CMAKE_SOURCE_DIR}/shaders/${shader_name}.hlsl" "${CMAKE_SOURCE_DIR}/shaders/color_common.hlsli"
++    COMMAND "${UPLIFT_DXC}" -nologo -HV 2021 -T ${shader_profile} -E main -O3 -WX ${shader_options}
++            -Fh "${shader_header}" -Vn g_${shader_name} "${CMAKE_SOURCE_DIR}/shaders/${shader_source}.hlsl"
++    DEPENDS "${CMAKE_SOURCE_DIR}/shaders/${shader_source}.hlsl" "${CMAKE_SOURCE_DIR}/shaders/color_common.hlsli"
+             "${CMAKE_SOURCE_DIR}/shaders/change_common.hlsli" "${CMAKE_SOURCE_DIR}/shaders/decode_common.hlsli"
+             "${CMAKE_SOURCE_DIR}/shaders/look_common.hlsli" "${CMAKE_SOURCE_DIR}/shaders/vk_common.hlsli"
+             "${CMAKE_SOURCE_DIR}/src/color/shader_values.h"
+diff --git a/shaders/decode_common.hlsli b/shaders/decode_common.hlsli
+index 8de91001afa5f57c1e4439bca296506ff435f65e..9e7dee10c8fe4f563ddef6779e0dea51d029476a 100644
+--- a/shaders/decode_common.hlsli
++++ b/shaders/decode_common.hlsli
+@@ -40,6 +40,47 @@ static const float SPATIAL_RADIUS = 1.5f;  // the tent's half-width, in work pix
+ static const float RANGE_SIGMA = 0.5f;     // the range kernel's width, in stops
+ static const float MIN_WEIGHT = 1e-4f;     // below this total the edge-aware sample falls back to bilinear
+ 
++#if UPLIFT_VK_SOURCE_STORAGE && !defined(__spirv__)
++// Direct D3D12 decode. Eight adjacent outputs span seven intervals, so at <=2/3
++// their rounded centers cover at most six texels. One halo texel per side
++// completes the 3x3 footprint. This shares reads only, not color computations.
++groupshared float4 shared_change[64];
++static int2 tile_origin;
++static bool use_tile;
++
++void PrimeChangeTile(uint2 pixel) {
++  uint2 size;
++  change_texture.GetDimensions(size.x, size.y);
++  use_tile = upsampling == 2u && all(size * 3u <= uint2(width,height) * 2u);
++  if (use_tile) {
++    const uint2 first = pixel & ~7u;
++    const float2 origin = (float2(first) + 0.5f) * (float2(size) / float2(width,height)) - 0.5f;
++    const int2 lower = int2(floor(origin));
++    tile_origin = lower + int2(origin - float2(lower) > 0.5f) - 1;
++    const uint2 local = pixel - first;
++    const int2 src = clamp(tile_origin + int2(local), int2(0,0), int2(size)-1);
++    // The change texture is RGBA16F. Every finite half is <= 65504 and is
++    // exactly representable in shared FP32. A larger tag excludes a nonfinite
++    // sample from all nine taps. The bilinear fallback reads the original.
++    const float4 value = change_texture.Load(int3(src, 0));
++    shared_change[local.y * 8u + local.x] =
++        all(isfinite(value)) ? value : float4(0.f, 0.f, 0.f, 131072.f);
++    // The condition depends exclusively on dispatch constants and texture size.
++    // All lanes participate even for a partial group at the right or bottom.
++    GroupMemoryBarrierWithGroupSync();
++  }
++}
++
++template<bool Cached>
++float4 ChangeTap(int2 tap, uint2 size) {
++  if (Cached) {
++    const int2 local = tap - tile_origin;
++    return shared_change[local.y * 8 + local.x];
++  }
++  return change_texture.Load(int3(clamp(tap, int2(0,0), int2(size)-1), 0));
++}
++#endif
++
+ // Classic: a bilinear sample of the change field at `position` (work pixels), clamped to its texels.
+ float3 ChangeBilinear(float2 position, uint2 size) {
+   const float2 clamped = clamp(position, float2(0.f, 0.f), float2(size) - 1.f);
+@@ -51,21 +92,51 @@ float3 ChangeBilinear(float2 position, uint2 size) {
+   return lerp(top, bottom, fraction.y);
+ }
+ 
+-// Edge-aware: Joint bilateral upsample over the 4x4 work pixels around `position`:
++// Edge-aware: Joint bilateral upsample over the work pixels around `position`:
+ // a tent in space, times how close each pixel's guide ℓ_M is to this output pixel's `guide`.
++#if UPLIFT_VK_SOURCE_STORAGE && !defined(__spirv__)
++template<bool Cached>
++float3 ChangeFootprint(float2 position, uint2 size, float guide) {
++#else
+ float3 ChangeEdgeAware(float2 position, uint2 size, float guide) {
++#endif
++#if UPLIFT_VK_SOURCE_STORAGE && !defined(__spirv__)
++  // Radius 1.5 gives at most three nonzero taps per axis. At exact half-texels
++  // both outer weights vanish. Preserve the original accumulation order.
++  const int2 lower = int2(floor(position));
++  const int2 base = lower + int2(position - float2(lower) > 0.5f);
++  static const int END_TAP = 1;
++#else
+   const int2 base = int2(floor(position));
++  static const int END_TAP = 2;
++#endif
+   float3 sum = float3(0.f, 0.f, 0.f);
+   float total = 0.f;
+-  [unroll] for (int y = -1; y <= 2; ++y) {
+-    [unroll] for (int x = -1; x <= 2; ++x) {
++  [unroll] for (int y = -1; y <= END_TAP; ++y) {
++    [unroll] for (int x = -1; x <= END_TAP; ++x) {
+       const int2 tap = base + int2(x, y);
+       const float2 gap = abs(position - float2(tap));  // not `distance`: an HLSL intrinsic
+       const float spatial = max(1.f - gap.x / SPATIAL_RADIUS, 0.f) * max(1.f - gap.y / SPATIAL_RADIUS, 0.f);
++#if UPLIFT_VK_SOURCE_STORAGE && !defined(__spirv__)
++      const float4 change = ChangeTap<Cached>(tap, size);
++#else
+       const float4 change = change_texture.Load(int3(clamp(tap, int2(0, 0), int2(size) - 1), 0));
++#endif
+       const float difference = guide - change.w;
+       const float weight = spatial * exp(-difference * difference / (2.f * RANGE_SIGMA * RANGE_SIGMA));
++#if UPLIFT_VK_SOURCE_STORAGE && !defined(__spirv__)
++      // The cached tile contains only finite components. Its invalid sentinel
++      // has a range weight of zero for the bounded model guide [-24, 1].
++      // Include zero weights as additive identities, keeping tap order.
++      if (Cached) {
++        sum += weight * change.xyz;
++        total += weight;
++        continue;
++      }
++      [flatten] if (and(weight > 0.f, all(isfinite(change)))) {
++#else
+       if (weight > 0.f && all(isfinite(change))) {
++#endif
+         sum += weight * change.xyz;
+         total += weight;
+       }
+@@ -74,6 +145,13 @@ float3 ChangeEdgeAware(float2 position, uint2 size, float guide) {
+   return (total >= MIN_WEIGHT ? sum / total : ChangeBilinear(position, size));
+ }
+ 
++#if UPLIFT_VK_SOURCE_STORAGE && !defined(__spirv__)
++float3 ChangeEdgeAware(float2 position, uint2 size, float guide) {
++  [branch] if (use_tile) return ChangeFootprint<true>(position, size, guide);
++  return ChangeFootprint<false>(position, size, guide);
++}
++#endif
++
+ // The mask's R channel, bilinear at this output pixel whatever the mask's size, clamped to [0, 1]; 1 when not finite.
+ float MaskAt(uint2 pixel) {
+   uint2 size;
+@@ -90,10 +168,16 @@ float MaskAt(uint2 pixel) {
+ }
+ 
+ // Region pixel `pixel` (0-based) in the stored encoding, with the source's alpha.
++#if UPLIFT_VK_SOURCE_STORAGE && !defined(__spirv__)
++float4 DecodeConfigured(uint2 pixel, uint encoding, uint upsampling, uint primaries) {
++#else
+ float4 DecodePixel(uint2 pixel) {
++#endif
+   const float4 source = UPLIFT_LOAD_SOURCE(uint2(source_x, source_y) + pixel);
+   precise float scale = input_scale * GameExposure(has_exposure, exposure_texture.Load(int3(0, 0, 0)), exposure_factor);
++#if !UPLIFT_VK_SOURCE_STORAGE || defined(__spirv__)
+   const uint primaries = options & OPTION_PRIMARIES_MASK;
++#endif
+   float3 change;
+   if (upsampling == 0u) {
+     change = change_texture.Load(int3(pixel, 0)).xyz;
+@@ -116,4 +200,15 @@ float4 DecodePixel(uint2 pixel) {
+                 source.a);
+ }
+ 
++#if UPLIFT_VK_SOURCE_STORAGE && !defined(__spirv__)
++float4 DecodePixel(uint2 pixel) {
++  const uint gamut = options & OPTION_PRIMARIES_MASK;
++  // Constant-fold the active linear HDR path. No pixel transfer or filter changes.
++  [branch] if (encoding == ENCODING_LINEAR_BT709 && gamut <= PRIMARIES_BT709 && upsampling == 2u) {
++    return DecodeConfigured(pixel, ENCODING_LINEAR_BT709, 2u, PRIMARIES_BT709);
++  }
++  return DecodeConfigured(pixel, encoding, upsampling, gamut);
++}
++#endif
++
+ #endif  // UPLIFT_DECODE_COMMON_HLSLI
+diff --git a/shaders/decode_cs.hlsl b/shaders/decode_cs.hlsl
+index 178e7770dc5990cd72148daa4b477092ff3baee8..075385c70477bd2864e2dd72889dbca0ca9da59e 100644
+--- a/shaders/decode_cs.hlsl
++++ b/shaders/decode_cs.hlsl
+@@ -9,6 +9,9 @@ UPLIFT_IMAGE_FORMAT(UPLIFT_VK_TARGET_FORMAT) RWTexture2D<float4> target_texture
+ // colour), with compute-legal state only.
+ [numthreads(8, 8, 1)]
+ void main(uint3 id : SV_DispatchThreadID) {
++#if UPLIFT_VK_SOURCE_STORAGE && !defined(__spirv__)
++  PrimeChangeTile(id.xy);
++#endif
+   if (id.x >= width || id.y >= height) return;
+   target_texture[uint2(origin_x, origin_y) + id.xy] = DecodePixel(id.xy);
+ }
+diff --git a/shaders/encode_cs.hlsl b/shaders/encode_cs.hlsl
+index 6c3f65aed6ed7ff27aa3f27c030f15ecd0f24cf4..0a652795f1d52ffc153fd193c19082ce99e63e1f 100644
+--- a/shaders/encode_cs.hlsl
++++ b/shaders/encode_cs.hlsl
+@@ -46,6 +46,26 @@ float3 AreaAverage(uint2 pixel, float scale) {
+   const int2 last = min(int2(ceil(high)) - 1, int2(source_width, source_height) - 1);
+   float3 sum = float3(0.f, 0.f, 0.f);
+   float total = 0.f;
++#if !defined(__spirv__)
++  // Linear BT.709 and scRGB use the same light conversion for BT.709 primaries.
++  // Keep larger reductions on the general loop. Zero extra weights and clamp their coordinates to the last valid tap.
++  if ((encoding == ENCODING_LINEAR_BT709 || encoding == ENCODING_SCRGB)
++      && (options & OPTION_PRIMARIES_MASK) <= PRIMARIES_BT709 && all(ratio <= 2.f) && all(last - first <= 2)) {
++    [unroll] for (int j = 0; j != 3; ++j) {
++      const int y = first.y + j;
++      const float cover_y = y <= last.y ? min(high.y, float(y + 1)) - max(low.y, float(y)) : 0.f;
++      [unroll] for (int i = 0; i != 3; ++i) {
++        const int x = first.x + i;
++        const float cover_x = x <= last.x ? min(high.x, float(x + 1)) - max(low.x, float(x)) : 0.f;
++        const float cover = cover_y * cover_x;
++        const int2 tap = int2(source_x, source_y) + min(int2(x, y), last);
++        sum += cover * LinearLight(ENCODING_LINEAR_BT709, PRIMARIES_BT709, UPLIFT_LOAD_SOURCE(tap).rgb, scale);
++        total += cover;
++      }
++    }
++    return (total > 0.f ? sum / total : float3(0.f, 0.f, 0.f));
++  }
++#endif
+   [loop] for (int y = first.y; y <= min(last.y, first.y + MAX_TAPS - 1); ++y) {
+     const float cover_y = min(high.y, float(y + 1)) - max(low.y, float(y));
+     [loop] for (int x = first.x; x <= min(last.x, first.x + MAX_TAPS - 1); ++x) {
+diff --git a/src/color/color_pipeline.cpp b/src/color/color_pipeline.cpp
+index 8d36b9ea6cc2be15a44e12f7e6b2ca75609fbfaa..c519854275831b66b55e025a608b326a05684285 100644
+--- a/src/color/color_pipeline.cpp
++++ b/src/color/color_pipeline.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "color/shader_constants.hpp"
+ #include "decode_cs.h"
++#include "decode_inplace_cs.h"
+ #include "decode_ps.h"
+ #include "decode_vs.h"
+ #include "encode_cs.h"
+@@ -205,6 +206,21 @@ bool ColorPipeline::Initialize(ID3D12Device* device, std::string* error) {
+   D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};
+   uav_loads_ = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)))
+                && options.TypedUAVLoadAdditionalFormats != FALSE;
++  // Query once per device. A failed capability check or optional PSO leaves the copy path intact.
++  in_place_decode_.Reset();
++  D3D12_FEATURE_DATA_FORMAT_SUPPORT hdr = {.Format = DXGI_FORMAT_R16G16B16A16_FLOAT};
++  if (uav_loads_ && SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &hdr, sizeof(hdr)))
++      && (hdr.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0
++      && (hdr.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0
++      && (hdr.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD) != 0) {
++    const D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {
++        .pRootSignature = root_signature_.Get(),
++        .CS = {.pShaderBytecode = g_decode_inplace_cs, .BytecodeLength = sizeof(g_decode_inplace_cs)},
++    };
++    if (FAILED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&in_place_decode_)))) {
++      nr::Log(nr::LogLevel::WARN, "D3D12 in-place decode unavailable, keeping the source copy");
++    }
++  }
+   if (!uav_loads_) {
+     nr::Log(nr::LogLevel::WARN, "this GPU has no typed UAV loads: Shape result, Metered exposure, pass strengths and Keep faces are unavailable");
+   }
+@@ -224,6 +240,10 @@ bool ColorPipeline::Initialize(ID3D12Device* device, std::string* error) {
+     nr::Logf(nr::LogLevel::ERR, "CreateDescriptorHeap (target) failed: {:#010x}", static_cast<uint32_t>(result));
+     return false;
+   }
++  shader_cpu_start_ = shader_heap_->GetCPUDescriptorHandleForHeapStart();
++  shader_gpu_start_ = shader_heap_->GetGPUDescriptorHandleForHeapStart();
++  target_cpu_start_ = target_heap_->GetCPUDescriptorHandleForHeapStart();
++  null_formats_.assign(shader_heap.NumDescriptors, DXGI_FORMAT_UNKNOWN);
+   descriptor_size_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+   // Every target format up front: no driver compile in the present path, and nothing allocated after the
+   // end-to-end test's VRAM baseline except NR itself.
+@@ -358,7 +378,7 @@ bool ColorPipeline::RecordDecode(ID3D12GraphicsCommandList* list, uint32_t slot,
+   target_view.Format = pass.target_view_format;
+   target_view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+   // RTV descriptors are read when OMSetRenderTargets records, so one slot serves every frame.
+-  const D3D12_CPU_DESCRIPTOR_HANDLE target_handle = target_heap_->GetCPUDescriptorHandleForHeapStart();
++  const D3D12_CPU_DESCRIPTOR_HANDLE target_handle = target_cpu_start_;
+   device_->CreateRenderTargetView(pass.target, &target_view, target_handle);
+   const shader::DecodeConstants constants = {
+       .encoding = static_cast<uint32_t>(pass.encoding), .target_srgb = (pass.target_view_srgb ? 1u : 0u), .input_scale = pass.input_scale,
+@@ -388,7 +408,12 @@ bool ColorPipeline::RecordDecode(ID3D12GraphicsCommandList* list, uint32_t slot,
+ bool ColorPipeline::RecordComputeDecode(ID3D12GraphicsCommandList* list, uint32_t slot, const ComputeDecodePass& pass) {
+   if (!SlotInRange(slot, "RecordComputeDecode")) return false;
+   const uint32_t base = slot * DESCRIPTORS_PER_SLOT + DECODE_TABLE;
+-  WriteTable(base, {{pass.source, pass.source_view_format}, {pass.nr_output}, ExposureView(pass.exposure),
++  const bool direct = pass.source == pass.target;
++  if (direct && (!HasInPlaceDecode() || pass.target == nullptr || pass.target_uav_format != DXGI_FORMAT_R16G16B16A16_FLOAT
++                 || pass.source_view_format != pass.target_uav_format || pass.origin_x != pass.source_x || pass.origin_y != pass.source_y))
++    return false;
++  // Do not expose the same resource as an SRV and UAV in this dispatch.
++  WriteTable(base, {{direct ? nullptr : pass.source, pass.source_view_format}, {pass.nr_output}, ExposureView(pass.exposure),
+                     {pass.mask, pass.mask_view_format}},
+              {{pass.target, pass.target_uav_format}});
+   const shader::DecodeConstants constants = {
+@@ -399,7 +424,7 @@ bool ColorPipeline::RecordComputeDecode(ID3D12GraphicsCommandList* list, uint32_
+       .source_x = pass.source_x, .source_y = pass.source_y, .options = pass.options | (pass.mask != nullptr ? shader_options::MASK : 0u),
+       .chroma_clamp = pass.chroma_clamp,
+   };
+-  DispatchCompute(list, compute_decode_pipeline_.Get(), shader::Bytes(constants), base, pass.width, pass.height);
++  DispatchCompute(list, direct ? in_place_decode_.Get() : compute_decode_pipeline_.Get(), shader::Bytes(constants), base, pass.width, pass.height);
+   return true;
+ }
+ 
+@@ -585,18 +610,27 @@ bool ColorPipeline::SupportsTypedUavStore(DXGI_FORMAT format) const {
+ }
+ 
+ D3D12_CPU_DESCRIPTOR_HANDLE ColorPipeline::CpuDescriptor(uint32_t index) const {
+-  D3D12_CPU_DESCRIPTOR_HANDLE handle = shader_heap_->GetCPUDescriptorHandleForHeapStart();
++  D3D12_CPU_DESCRIPTOR_HANDLE handle = shader_cpu_start_;
+   handle.ptr += static_cast<SIZE_T>(index) * descriptor_size_;
+   return handle;
+ }
+ 
+ D3D12_GPU_DESCRIPTOR_HANDLE ColorPipeline::GpuDescriptor(uint32_t index) const {
+-  D3D12_GPU_DESCRIPTOR_HANDLE handle = shader_heap_->GetGPUDescriptorHandleForHeapStart();
++  D3D12_GPU_DESCRIPTOR_HANDLE handle = shader_gpu_start_;
+   handle.ptr += static_cast<UINT64>(index) * descriptor_size_;
+   return handle;
+ }
+ 
++bool ColorPipeline::ReuseNullView(uint32_t index, ID3D12Resource* resource, DXGI_FORMAT format) {
++  // A heap slot is reused only after the caller's fence. Never cache a live pointer: its address can be recycled.
++  const DXGI_FORMAT next = resource == nullptr ? format : DXGI_FORMAT_UNKNOWN;
++  if (next != DXGI_FORMAT_UNKNOWN && null_formats_[index] == next) return true;
++  null_formats_[index] = next;
++  return false;
++}
++
+ void ColorPipeline::WriteShaderResource(uint32_t index, ID3D12Resource* resource, DXGI_FORMAT format) {
++  if (ReuseNullView(index, resource, format)) return;
+   D3D12_SHADER_RESOURCE_VIEW_DESC view = {};
+   view.Format = format;
+   view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+@@ -606,6 +640,7 @@ void ColorPipeline::WriteShaderResource(uint32_t index, ID3D12Resource* resource
+ }
+ 
+ void ColorPipeline::WriteUnorderedAccess(uint32_t index, ID3D12Resource* resource, DXGI_FORMAT format) {
++  if (ReuseNullView(index, resource, format)) return;
+   D3D12_UNORDERED_ACCESS_VIEW_DESC view = {};
+   view.Format = format;
+   view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+diff --git a/src/color/color_pipeline.hpp b/src/color/color_pipeline.hpp
+index 03238c61a8d41163e23d4e23504d4916f34a05c0..eac88ea829bb1c83e64a9eaf5bfdc8df662142fe 100644
+--- a/src/color/color_pipeline.hpp
++++ b/src/color/color_pipeline.hpp
+@@ -10,6 +10,7 @@
+ #include <span>
+ #include <string>
+ #include <unordered_map>
++#include <vector>
+ 
+ #include "color/encoding.hpp"
+ #include "look/look_math.hpp"
+@@ -65,7 +66,8 @@ struct DecodePass {
+ 
+ // The After-DLSS decode: compute, into a region of a UAV target.
+ struct ComputeDecodePass {
+-  ID3D12Resource* source = nullptr;  // the source copy, NON_PIXEL_SHADER_RESOURCE
++  // source == target selects a pointwise RGBA16F read/write via u0. Otherwise source is a separate compute SRV.
++  ID3D12Resource* source = nullptr;
+   DXGI_FORMAT source_view_format = DXGI_FORMAT_UNKNOWN;
+   ID3D12Resource* nr_output = nullptr;  // RGBA16F change field, NON_PIXEL_SHADER_RESOURCE
+   ID3D12Resource* target = nullptr;     // UNORDERED_ACCESS
+@@ -258,6 +260,7 @@ class ColorPipeline {
+   [[nodiscard]] bool HasDecodePipeline(DXGI_FORMAT target_view_format) const;
+   // Whether the device can store to `format` through a typed UAV (cached per format).
+   [[nodiscard]] bool SupportsTypedUavStore(DXGI_FORMAT format) const;
++  [[nodiscard]] bool HasInPlaceDecode() const { return in_place_decode_ != nullptr; }
+   // Typed UAV loads of RGBA16F, R16F and RGBA32F, which the look passes need.
+   [[nodiscard]] bool SupportsUavLoads() const { return uav_loads_; }
+   // Whether the Keep faces pipeline was built; Initialize can succeed without it.
+@@ -266,6 +269,7 @@ class ColorPipeline {
+  private:
+   [[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE CpuDescriptor(uint32_t index) const;
+   [[nodiscard]] D3D12_GPU_DESCRIPTOR_HANDLE GpuDescriptor(uint32_t index) const;
++  [[nodiscard]] bool ReuseNullView(uint32_t index, ID3D12Resource* resource, DXGI_FORMAT format);
+   void WriteShaderResource(uint32_t index, ID3D12Resource* resource, DXGI_FORMAT format);
+   void WriteUnorderedAccess(uint32_t index, ID3D12Resource* resource, DXGI_FORMAT format);
+   struct View {
+@@ -285,6 +289,7 @@ class ColorPipeline {
+   Microsoft::WRL::ComPtr<ID3D12RootSignature> root_signature_;
+   Microsoft::WRL::ComPtr<ID3D12PipelineState> encode_pipeline_;
+   Microsoft::WRL::ComPtr<ID3D12PipelineState> compute_decode_pipeline_;
++  Microsoft::WRL::ComPtr<ID3D12PipelineState> in_place_decode_;
+   Microsoft::WRL::ComPtr<ID3D12PipelineState> motion_pipeline_;
+   // The look, meter and resolve pipelines.
+   Microsoft::WRL::ComPtr<ID3D12PipelineState> meter_pipeline_;
+@@ -298,6 +303,11 @@ class ColorPipeline {
+   mutable std::unordered_map<DXGI_FORMAT, bool> typed_uav_store_;
+   Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> shader_heap_;  // shader-visible CBV/SRV/UAV ring
+   Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> target_heap_;  // one CPU RTV, rewritten per decode
++  D3D12_CPU_DESCRIPTOR_HANDLE shader_cpu_start_ = {};
++  D3D12_GPU_DESCRIPTOR_HANDLE shader_gpu_start_ = {};
++  D3D12_CPU_DESCRIPTOR_HANDLE target_cpu_start_ = {};
++  // The table layout fixes each slot's view kind. UNKNOWN means unwritten or last bound to a resource.
++  std::vector<DXGI_FORMAT> null_formats_;
+   uint32_t descriptor_size_ = 0u;
+   bool uav_loads_ = false;  // TypedUAVLoadAdditionalFormats
+ };
+diff --git a/src/sources/nr_pipeline.cpp b/src/sources/nr_pipeline.cpp
+index 45c5ca69f7f6ec317f506c5afedc5243d322baa1..299cf4dfc143db8e25a61e3daac7860bc826e415 100644
+--- a/src/sources/nr_pipeline.cpp
++++ b/src/sources/nr_pipeline.cpp
+@@ -306,7 +306,9 @@ nr::SkipReason NrPipeline::EnsureIntermediates(const SetPlan& plan) {
+                                           L"Uplift source copy")),
+       .model_a = CreateTexture(plan.sizes.canvas, DXGI_FORMAT_R16G16B16A16_FLOAT, UAV, COMPUTE_READ, L"Uplift model A"),
+       .model_b = CreateTexture(plan.sizes.canvas, DXGI_FORMAT_R16G16B16A16_FLOAT, UAV, COMPUTE_READ, L"Uplift model B"),
+-      .zero_motion = CreateTexture(plan.sizes.canvas, DXGI_FORMAT_R16G16_FLOAT, UAV, COMPUTE_READ, L"Uplift zero motion"),
++      .zero_motion = (plan.need_zero_motion
++                          ? CreateTexture(plan.sizes.canvas, DXGI_FORMAT_R16G16_FLOAT, UAV, COMPUTE_READ, L"Uplift zero motion")
++                          : Texture()),
+       .change = CreateTexture(plan.sizes.image, DXGI_FORMAT_R16G16B16A16_FLOAT, UAV, COMPUTE_READ, L"Uplift change field"),
+       .canvas_motion = (plan.canvas_motion
+                             ? CreateTexture(plan.sizes.canvas, DXGI_FORMAT_R16G16_FLOAT, UAV, COMPUTE_READ, L"Uplift canvas motion")
+@@ -316,12 +318,13 @@ nr::SkipReason NrPipeline::EnsureIntermediates(const SetPlan& plan) {
+                                : Texture()),
+       .plan = plan,
+       .bytes = plan.sizes.output.Pixels() * plan.source_bytes_per_pixel
+-               + plan.sizes.canvas.Pixels() * (2u * MODEL_BYTES_PER_PIXEL + MOTION_BYTES_PER_PIXEL)
++               + plan.sizes.canvas.Pixels() * (2u * MODEL_BYTES_PER_PIXEL + (plan.need_zero_motion ? MOTION_BYTES_PER_PIXEL : 0u))
+                + plan.sizes.image.Pixels() * MODEL_BYTES_PER_PIXEL
+                + (plan.canvas_motion ? plan.sizes.canvas.Pixels() * MOTION_BYTES_PER_PIXEL : 0u)
+                + plan.sizes.private_color.Pixels() * MODEL_BYTES_PER_PIXEL,
++      .motion_needs_clear = plan.need_zero_motion,
+   };
+-  const bool complete = created.model_a && created.model_b && created.zero_motion
++  const bool complete = created.model_a && created.model_b && (!plan.need_zero_motion || created.zero_motion)
+                         && (plan.copy_format == DXGI_FORMAT_UNKNOWN || created.source_copy) && created.change
+                         && (!plan.canvas_motion || created.canvas_motion) && (!pre_sr || created.private_color);
+   if (!complete) {
+@@ -892,11 +895,19 @@ PipelineResult NrPipeline::RecordUav(ID3D12GraphicsCommandList* list, const UavT
+   const uint32_t slot = next_slot_;
+   if (!timeline_.IsComplete(slot_marks_[slot])) return {.reason = nr::SkipReason::DESCRIPTORS_BUSY};
+   const WorkLayout work = ResolveLayout(layout, size);
++  // Only the full mip with an identical typed view can safely replace the source copy.
++  const bool direct = color_.HasInPlaceDecode() && description.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
++                      && description.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && description.SampleDesc.Count == 1u
++                      && description.MipLevels == 1u && description.DepthOrArraySize == 1u
++                      && (description.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0
++                      && (description.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0
++                      && region.x == 0u && region.y == 0u && size.width == description.Width && size.height == description.Height;
+   if (const nr::SkipReason problem = EnsureIntermediates({
+           .sizes = {.output = size, .image = work.image, .canvas = work.canvas},
+-          .copy_format = format->copy_format,
+-          .source_bytes_per_pixel = format->bytes_per_pixel,
++          .copy_format = direct ? DXGI_FORMAT_UNKNOWN : format->copy_format,
++          .source_bytes_per_pixel = direct ? 0u : format->bytes_per_pixel,
+           .kind = TargetKind::UAV,
++          .need_zero_motion = !target.direct_motion_only || inputs.motion.resource == nullptr,
+       });
+       problem != nr::SkipReason::NONE) {
+     return {.reason = problem};
+@@ -909,31 +920,48 @@ PipelineResult NrPipeline::RecordUav(ID3D12GraphicsCommandList* list, const UavT
+   const uint32_t options = ShaderOptions(config_.fixes);
+   NoteMeterBasis(part.slice.stage, target.encoding, input_scale);
+   const ExposureChoice exposure = ChooseExposure(target.encoding, target.exposure, target.exposure_factor);
+-  ID3D12Resource* const source_copy = set_->intermediates.source_copy.Get();
++  ID3D12Resource* const source_image = direct ? target.resource : set_->intermediates.source_copy.Get();
+   const MotionSource motion_source = (inputs.motion.resource != nullptr ? MotionSource::DIRECT : MotionSource::NONE);
+ 
+-  // 1. Source copy ← the region. DLSS leaves its Output in UNORDERED_ACCESS, and so does Uplift.
+-  Transition(list, target.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+-  Transition(list, source_copy, COMPUTE_READ, D3D12_RESOURCE_STATE_COPY_DEST);
+-  const D3D12_TEXTURE_COPY_LOCATION destination = {
+-      .pResource = source_copy, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0u};
+-  const D3D12_TEXTURE_COPY_LOCATION origin = {
+-      .pResource = target.resource, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0u};
+-  const D3D12_BOX box = {.left = region.x, .top = region.y, .front = 0u, .right = region.x + region.width,
+-                         .bottom = region.y + region.height, .back = 1u};
+-  list->CopyTextureRegion(&destination, 0u, 0u, 0u, &origin, &box);
+-  Transition(list, source_copy, D3D12_RESOURCE_STATE_COPY_DEST, COMPUTE_READ);
+-  Transition(list, target.resource, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++  // Keep the DLSS output readable until all neighbourhood reads (including the change field) are done.
++  // A failure anywhere in those passes must return it to the state promised to the caller.
++  struct RestoreOutput {
++    ID3D12GraphicsCommandList* list;
++    ID3D12Resource* resource;
++    void Finish() {
++      if (resource != nullptr) {
++        Transition(list, resource, COMPUTE_READ, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++        resource = nullptr;
++      }
++    }
++    ~RestoreOutput() { Finish(); }
++  } read{list, direct ? target.resource : nullptr};
++  if (direct) {
++    Transition(list, target.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, COMPUTE_READ);
++  } else {
++    // 1. Source copy ← the region. DLSS leaves its Output in UNORDERED_ACCESS, and so does Uplift.
++    Transition(list, target.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
++    Transition(list, source_image, COMPUTE_READ, D3D12_RESOURCE_STATE_COPY_DEST);
++    const D3D12_TEXTURE_COPY_LOCATION destination = {
++        .pResource = source_image, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0u};
++    const D3D12_TEXTURE_COPY_LOCATION origin = {
++        .pResource = target.resource, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0u};
++    const D3D12_BOX box = {.left = region.x, .top = region.y, .front = 0u, .right = region.x + region.width,
++                           .bottom = region.y + region.height, .back = 1u};
++    list->CopyTextureRegion(&destination, 0u, 0u, 0u, &origin, &box);
++    Transition(list, source_image, D3D12_RESOURCE_STATE_COPY_DEST, COMPUTE_READ);
++    Transition(list, target.resource, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++  }
+   const nr::Rect copied = {.x = 0u, .y = 0u, .width = size.width, .height = size.height};
+   if (exposure.metered || exposure.probe) {
+     RecordMeter(list, slot,
+-                {.source = source_copy, .source_view_format = format->source_view_format, .region = copied, .encoding = target.encoding,
++                {.source = source_image, .source_view_format = format->source_view_format, .region = copied, .encoding = target.encoding,
+                  .primaries = (options & color::shader_options::PRIMARIES_MASK), .input_scale = input_scale},
+                 exposure);
+   }
+   // 2. Encode into A with the game's exposure, resampled to the work image.
+   const color::EncodePass encode = {
+-      .source = source_copy,
++      .source = source_image,
+       .source_view_format = format->source_view_format,
+       .width = work.image.width,
+       .height = work.image.height,
+@@ -961,9 +989,10 @@ PipelineResult NrPipeline::RecordUav(ID3D12GraphicsCommandList* list, const UavT
+             .motion_scale_x = inputs.motion_scale_x, .motion_scale_y = inputs.motion_scale_y};
+   }
+   // 5. The compute decode into the region, then a UAV barrier so the game's next reads see NR's result.
++  read.Finish();
+   const bool decoded = color_.RecordComputeDecode(
+       list, slot,
+-      {.source = source_copy, .source_view_format = format->source_view_format, .nr_output = after.texture,
++      {.source = source_image, .source_view_format = format->source_view_format, .nr_output = after.texture,
+        .target = target.resource, .target_uav_format = format->uav_format, .origin_x = region.x, .origin_y = region.y,
+        .width = size.width, .height = size.height, .encoding = target.encoding, .input_scale = input_scale,
+        .transfer_strength = target.transfer_strength, .color_strength = target.color_strength,
+@@ -975,6 +1004,10 @@ PipelineResult NrPipeline::RecordUav(ID3D12GraphicsCommandList* list, const UavT
+     return {.recorded = true, .reason = nr::SkipReason::DECODE_FAILED, .motion_source = motion_source,
+             .motion_scale_x = inputs.motion_scale_x, .motion_scale_y = inputs.motion_scale_y};
+   }
++  if (direct && !direct_decode_logged_) {
++    direct_decode_logged_ = true;
++    nr::Logf(nr::LogLevel::INFO, "N18 D3D12: in-place RGBA16F decode recorded at {}x{}, no source copy", size.width, size.height);
++  }
+   return {.recorded = true, .nr_applied = true, .passes_run = evaluated.passes_run, .reason = evaluated.reason,
+           .from_session = nr::SessionWroteMessage(evaluated.reason), .motion_source = motion_source,
+           .motion_scale_x = inputs.motion_scale_x, .motion_scale_y = inputs.motion_scale_y};
+diff --git a/src/sources/nr_pipeline.hpp b/src/sources/nr_pipeline.hpp
+index ffb738366909a6c6a75aefb8458129886585f530..cbe7cdcd104a3c8b6e8317944cde33c4377bc80c 100644
+--- a/src/sources/nr_pipeline.hpp
++++ b/src/sources/nr_pipeline.hpp
+@@ -56,6 +56,9 @@ struct UavTarget {
+   float color_strength = 1.f;
+   ID3D12Resource* exposure = nullptr;  // DLSS's ExposureTexture, NON_PIXEL_SHADER_RESOURCE, or null
+   float exposure_factor = 1.f;         // DLSS.Exposure.Scale ÷ DLSS.Pre.Exposure
++  // RecordUav only. The host normally provides motion on every recording, so omit the
++  // spare zero-vector texture when those vectors are present. Other sources keep it.
++  bool direct_motion_only = false;
+ };
+ 
+ struct PipelineResult {
+@@ -289,13 +292,14 @@ class NrPipeline final : private nr::PassResolver {
+     uint32_t source_bytes_per_pixel = 0u;
+     TargetKind kind = TargetKind::PRESENT;
+     bool canvas_motion = false;                     // pre-SR in a canvas, with motion vectors to copy into it
++    bool need_zero_motion = true;                   // also part of plan equality when the motion source changes
+     friend bool operator==(const SetPlan&, const SetPlan&) = default;
+   };
+   struct Intermediates {
+     Texture source_copy;
+     Texture model_a;
+     Texture model_b;
+-    Texture zero_motion;
++    Texture zero_motion;  // only with SetPlan::need_zero_motion
+     Texture change;         // required RGBA16F change field at the image size
+     Texture canvas_motion;  // the canvas size: only with SetPlan::canvas_motion
+     Texture private_color;  // pre-SR only
+@@ -394,6 +398,7 @@ class NrPipeline final : private nr::PassResolver {
+   uint32_t next_slot_ = 0u;
+   uint64_t last_present_frame_ = 0u;
+   bool allocation_failure_logged_ = false;
++  bool direct_decode_logged_ = false;
+   MotionCopies motion_copies_;
+   PresentMotionCounters present_motion_counters_;
+   LaunchpadMotion launchpad_motion_;

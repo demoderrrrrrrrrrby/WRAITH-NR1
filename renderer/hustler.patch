@@ -1,0 +1,2583 @@
+diff --git a/crates/hustler-pc/build.rs b/crates/hustler-pc/build.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8508e92264f8f3f447ad6bb336fecf5834acc4bc
+--- /dev/null
++++ b/crates/hustler-pc/build.rs
+@@ -0,0 +1,15 @@
++fn main() {
++    for (flag, path) in [("has_settings_table", "../../docs/dev/settings-from-prior-base.md"),
++                         ("has_launcher_presets", "../../bin/launcher/presets/Default.ini")] {
++        println!("cargo:rustc-check-cfg=cfg({flag})");
++        if std::path::Path::new(path).is_file() {
++            println!("cargo:rustc-cfg={flag}");
++        }
++    }
++    // The standalone test tools must use the same Agility runtime as the game.
++    if std::env::var_os("NATIVE_TEST_SDK620").is_some() {
++        println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKVersion,DATA");
++        println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKPath,DATA");
++    }
++    println!("cargo:rerun-if-env-changed=NATIVE_TEST_SDK620");
++}
+diff --git a/crates/hustler-pc/shaders/guides.hlsl b/crates/hustler-pc/shaders/guides.hlsl
+index 2f5161f9e79720c23e4ae1ff14250937d516bbb4..93fa2667191eba982c3f07aca451c78efba782b4 100644
+--- a/crates/hustler-pc/shaders/guides.hlsl
++++ b/crates/hustler-pc/shaders/guides.hlsl
+@@ -62,22 +62,38 @@ float3 towards_the_eye(float3 f0, float rough, float facing) {
+     return saturate(f0 * ab.x + ab.y);
+ }
+ 
++// The 8x8 group covers four by four half-resolution centres. Include each
++// centre's two-sample halo and each lane can load exactly one shared tap.
++// Clamp the group origin too, for odd dimensions with a one-pixel edge group.
++groupshared float2 neighborhood[64];
++
++int2 first_half(uint2 group) {
++    return min(int2(group * 4), max(int2(width, height) / 2 - 1, 0));
++}
++
++void fill_tile(uint2 group, uint2 lane) {
++    int2 last = max(int2(width, height) / 2 - 1, 0);
++    int2 q = clamp(first_half(group) + int2(lane) - 2, 0, last);
++    neighborhood[lane.y * 8 + lane.x] = float2(abs(distances_in[q].x), away(depth_in[q * 2]));
++}
++
+ // The harmonic mean of the distances around, without those of what lies nearer or further away.
+-float distance_at(uint2 at) {
+-    int2 last = max(int2(width, height) / 2 - 1, 0), all = int2(width, height) - 1;
+-    int2 middle = min(int2(at / 2), last);
++float distance_at(uint2 at, uint2 group) {
++    int2 last = max(int2(width, height) / 2 - 1, 0);
++    int2 middle = min(int2(at / 2), last) - first_half(group) + 2;
+     float own = away(depth_in[at]);
+     float apart = max(own * 0.04, 0.08);
+     float sum = 0.0, weights = 0.0;
+     for (int y = -2; y <= 2; y++) {
+         for (int x = -2; x <= 2; x++) {
+-            int2 q = clamp(middle + int2(x, y), 0, last);
+-            float d = abs(distances_in[q].x);
++            int2 q = middle + int2(x, y);
++            float2 tap = neighborhood[q.y * 8 + q.x];
++            float d = tap.x;
+             // (Nothing was found, or it is no number.)
+             if (!(d > 0.001 && d < 7e4)) continue;
+             bool other = x != 0 || y != 0;
+             if (other && own > 0.0) {
+-                float its = away(depth_in[min(q * 2, all)]);
++                float its = tap.y;
+                 if (its <= 0.0 || abs(its - own) > apart) continue;
+             }
+             float weight = other ? 1.0 / (1.0 + 0.5 * float(x * x + y * y)) : 3.0;
+@@ -89,7 +105,13 @@ float distance_at(uint2 at) {
+ }
+ 
+ [RootSignature(ROOT)]
+-[numthreads(8, 8, 1)] void guides(uint3 id : SV_DispatchThreadID) {
++[numthreads(8, 8, 1)] void guides(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
++    // This branch is uniform across the group. Synchronize before any
++    // out-of-bounds or sky lane returns, including in a partial group.
++    if ((flags & 1) != 0) {
++        fill_tile(group.xy, lane.xy);
++        GroupMemoryBarrierWithGroupSync();
++    }
+     uint2 at = id.xy;
+     if (at.x >= width || at.y >= height) return;
+     float4 c = colour_in[at], t = direction_in[at], s = reflection_in[at];
+@@ -110,5 +132,5 @@ float distance_at(uint2 at) {
+     direction_roughness[at] = float4(n, rough);
+     reflection[at] = float4(towards_the_eye(1.0 - a * a, rough, saturate(abs(dot(n, eye)))), 1.0);
+     bool known = (flags & 1) != 0 && rough < ROUGH;
+-    distances[at] = known ? lerp(FAR, distance_at(at), saturate((ROUGH - rough) / (ROUGH - SMOOTH))) : FAR;
++    distances[at] = known ? lerp(FAR, distance_at(at, group.xy), saturate((ROUGH - rough) / (ROUGH - SMOOTH))) : FAR;
+ }
+diff --git a/crates/hustler-pc/shaders/rays.hlsl b/crates/hustler-pc/shaders/rays.hlsl
+index bb366584b6f4adfd2dfa64d18d997956258173ca..934209f4d630ef584a8c25894494bb1dbf2aeac9 100644
+--- a/crates/hustler-pc/shaders/rays.hlsl
++++ b/crates/hustler-pc/shaders/rays.hlsl
+@@ -145,6 +145,30 @@ void positions(uint3 id : SV_DispatchThreadID) {
+     }
+     if (id.x >= here) return;
+     uint at = place + 4 * (geometries + 2) + 36 * (first + id.x);
++    // The unpacked float3 format is also used for the console's short positions.
++    // One triangle at a time, with the same aligned DWORD footprint as number().
++    if (format == 6) {
++        uint3 ids;
++        if (number_bytes == 2) {
++            // This covers both the 0 and 2 byte phases of a six-byte index triple.
++            if (numbers_at > 0xfffffffau || id.x > (0xfffffffau - numbers_at) / 6u) return;
++            uint a = numbers_at + 6u * id.x;
++            uint2 p = others.Load2(a & ~3u);
++            ids = (a & 2u) == 0u ? uint3(p.x & 65535u, p.x >> 16, p.y & 65535u)
++                                  : uint3(p.x >> 16, p.y & 65535u, p.y >> 16);
++        } else if (number_bytes == 4) {
++            if (numbers_at > 0xfffffff4u || id.x > (0xfffffff4u - numbers_at) / 12u) return;
++            ids = others.Load3(numbers_at + 12u * id.x);
++        } else {
++            ids = id.x * 3u + uint3(0, 1, 2);
++        }
++        ids = min(ids, corners_all - 1);
++        [unroll] for (uint c = 0; c < 3; ++c) {
++            float4 p = float4(asfloat(from.Load3(corners_at + stride * ids[c])), 1);
++            to.Store3(at + 12 * c, asuint(float3(dot(rows[0], p), dot(rows[1], p), dot(rows[2], p))));
++        }
++        return;
++    }
+     for (uint c = 0; c < 3; ++c) {
+         float4 p = float4(corner(number(3 * id.x + c)), 1);
+         to.Store3(at + 12 * c, asuint(float3(dot(rows[0], p), dot(rows[1], p), dot(rows[2], p))));
+diff --git a/crates/hustler-pc/shaders/screen.hlsl b/crates/hustler-pc/shaders/screen.hlsl
+index f469cae1fd3cd2d964046206926886ee283e65c9..57af301498e1163079c9870af5b1d421a5193074 100644
+--- a/crates/hustler-pc/shaders/screen.hlsl
++++ b/crates/hustler-pc/shaders/screen.hlsl
+@@ -57,6 +57,8 @@ float3 pq(float3 nits) {
+ 
+ float4 brought(float4 c, float white) {
+     float covers = saturate(c.a);
++    // The converted RGB is premultiplied by coverage. Empty UI tiles need no gamma, gamut or PQ work.
++    [branch] if (covers == 0.0) return float4(0.0, 0.0, 0.0, 0.0);
+     float3 l = pow(saturate(c.rgb / max(covers, 1e-4)), 2.2);
+     float3 wide = float3(
+         dot(l, float3(0.6274039, 0.3292830, 0.0433131)),
+diff --git a/crates/hustler-pc/shaders/sharpen.hlsl b/crates/hustler-pc/shaders/sharpen.hlsl
+index 5d76ebfb37ab8858af37e08c13842de3b811789c..4c2a4321ad68467f4e5ebc77a1a1df82a127da71 100644
+--- a/crates/hustler-pc/shaders/sharpen.hlsl
++++ b/crates/hustler-pc/shaders/sharpen.hlsl
+@@ -87,7 +87,8 @@ void sharpen(int2 p : SV_DispatchThreadID) {
+     float exposed = exposure.Load(int3(0, 0, 0)).r / multiplied;
+     if (!(exposed > 1e-4 && exposed < 1e4))
+         exposed = 1.0;
+-    float3 b = at(p + int2(0, -1), exposed), d = at(p + int2(-1, 0), exposed), e = at(p, exposed);
++    float4 center = picture.Load(int3(p, 0));
++    float3 b = at(p + int2(0, -1), exposed), d = at(p + int2(-1, 0), exposed), e = min(max(center.rgb, 0.0), 65000.0) * exposed;
+     float3 f = at(p + int2(1, 0), exposed), h = at(p + int2(0, 1), exposed);
+     float3 low = min(e, min(min(b, d), min(f, h))), high = max(e, max(max(b, d), max(f, h)));
+     float3 bi = inside(b), di = inside(d), ei = inside(e), fi = inside(f), hi = inside(h);
+@@ -97,5 +98,5 @@ void sharpen(int2 p : SV_DispatchThreadID) {
+         c = outside(saturate((lobe * (bi + di + fi + hi) + ei) / (1.0 + 4.0 * lobe)));
+         c = clamp(c, low * (1.0 - BEYOND), high * (1.0 + BEYOND));
+     }
+-    sharpened[p] = float4(c / exposed, picture.Load(int3(p, 0)).a);
++    sharpened[p] = float4(c / exposed, center.a);
+ }
+diff --git a/crates/hustler-pc/src/lib.rs b/crates/hustler-pc/src/lib.rs
+index 90705df8c20ca73897bfa9da576d9823d010baff..9a62f829f26eb6fa8d74d2827633e828fbefe03e 100644
+--- a/crates/hustler-pc/src/lib.rs
++++ b/crates/hustler-pc/src/lib.rs
+@@ -31,3 +31,7 @@ pub mod system;
+ pub mod title;
+ mod upscaler;
+ pub mod wide;
++
++#[cfg(all(test, target_os = "windows"))]
++#[path = "../../../apps/larp/src/agility.rs"]
++mod test_agility;
+diff --git a/crates/hustler-pc/src/panels/launcher.rs b/crates/hustler-pc/src/panels/launcher.rs
+index 4ddf66fd939d2bfffd76cb480a25f648cdcd468f..acfcb986aed3940ccf5287c9b36f75ce0f5ada18 100644
+--- a/crates/hustler-pc/src/panels/launcher.rs
++++ b/crates/hustler-pc/src/panels/launcher.rs
+@@ -198,6 +198,7 @@ mod tests {
+ 
+     /// The presets the launcher brings: every line is something this program has.
+     #[test]
++    #[cfg(has_launcher_presets)]
+     fn the_launchers_presets_are_all_known() {
+         let all = rows::tests::untouched();
+         for (name, text) in [
+diff --git a/crates/hustler-pc/src/panels/rows.rs b/crates/hustler-pc/src/panels/rows.rs
+index 4627a1ae05e2b3230929ce532c07ccc139895ad9..cab1044df8b171c73c334623b05461fae9df57f7 100644
+--- a/crates/hustler-pc/src/panels/rows.rs
++++ b/crates/hustler-pc/src/panels/rows.rs
+@@ -380,6 +380,7 @@ fn level(all: &[Opt], of: Level) -> (Pick, bool) {
+ pub(super) mod tests {
+     use super::*;
+ 
++    #[cfg(has_settings_table)]
+     const TABLE: &str = include_str!("../../../../docs/dev/settings-from-prior-base.md");
+ 
+     /// The menu's rows as they are if nobody chose anything.
+@@ -405,6 +406,7 @@ pub(super) mod tests {
+     }
+ 
+     #[test]
++    #[cfg(has_settings_table)]
+     fn what_waits_waits_for_the_job_the_table_names() {
+         let all = untouched();
+         let rows = TABLE.lines().filter_map(|line| {
+diff --git a/crates/hustler-pc/src/render/between.rs b/crates/hustler-pc/src/render/between.rs
+index a6f13258f37f1fcd7bbcef645055b9f6841ee619..d426e65709653ede1a64ee8d8b8ea3479bbf74eb 100644
+--- a/crates/hustler-pc/src/render/between.rs
++++ b/crates/hustler-pc/src/render/between.rs
+@@ -256,6 +256,8 @@ impl Works {
+ pub(super) struct Side {
+     pub(super) queue: ID3D12CommandQueue,
+     pub(super) air: Air,
++    // When the game and FG share a queue, submission order already covers both dependencies.
++    pub(super) separate: bool,
+     /// (Without them the log has no times.)
+     times: Option<Times>,
+ }
+@@ -271,7 +273,7 @@ impl Side {
+             // SAFETY: a plain creation.
+             (kind, unsafe { device.CreateCommandQueue(&desc) }.map_err(err("a queue for pictures between the engine's"))?)
+         };
+-        Ok(Side { times: Times::new(device, &queue).ok(), queue, air: Air::new(device, kind)? })
++        Ok(Side { separate: works != Works::InTurn, times: Times::new(device, &queue).ok(), queue, air: Air::new(device, kind)? })
+     }
+ 
+     /// Has `who` make a frame's pictures, behind what the engine's queue does up to `n`. Whether they are to be shown.
+@@ -296,7 +298,9 @@ impl Side {
+             });
+             let made = who.make(&list, &newest, into);
+             self.times.iter_mut().for_each(|t| t.ends(&list, i));
+-            self.queue.Wait(engines, n).map_err(err("pictures between the engine's"))?;
++            if self.separate {
++                self.queue.Wait(engines, n).map_err(err("pictures between the engine's"))?;
++            }
+             self.air.fly(i, &self.queue)?;
+             made
+         }
+diff --git a/crates/hustler-pc/src/render/clock.rs b/crates/hustler-pc/src/render/clock.rs
+index 6ff68c917bbdff6a71d8b7864a83d6c106e88dfc..5f61496b244e6dc97f55d8c29b6bf3f0ad6b7797 100644
+--- a/crates/hustler-pc/src/render/clock.rs
++++ b/crates/hustler-pc/src/render/clock.rs
+@@ -38,6 +38,55 @@ pub(crate) const CLEARS: u64 = 3;
+ pub(crate) const ASIDE: u64 = 4;
+ pub(crate) const STRUCTURES: u64 = 5;
+ pub(crate) const UPSCALER: u64 = 6;
++pub(crate) const GUIDES: u64 = 8;
++pub(crate) const RECONSTRUCTION: u64 = 9;
++pub(crate) const SHARPEN: u64 = 10;
++pub(crate) const FG_INPUTS: u64 = 11;
++pub(crate) const RESAMPLE: u64 = 12;
++const NEURAL_RENDERING: u64 = 13;
++const UPSCALE_STAGES: [(u64, &str); 7] = [
++    (UPSCALER, "setup"),
++    (GUIDES, "guides"),
++    (RECONSTRUCTION, "RR_with_hooks"),
++    (NEURAL_RENDERING, "native_NR"),
++    (SHARPEN, "sharpen"),
++    (FG_INPUTS, "FG_inputs"),
++    (RESAMPLE, "fallback"),
++];
++
++/// Borrow the current list for submission tags and, when enabled, timestamp queries.
++/// The queries resolve with its normal fence. Submission tags work even without a clock.
++#[derive(Default)]
++pub(crate) struct Stages<'a> {
++    clock: Option<&'static Clock>,
++    open: Option<&'a mut Open>,
++}
++
++impl<'a> Stages<'a> {
++    #[inline]
++    pub(crate) fn on(open: Option<&'a mut Open>) -> Self {
++        Self { clock: running(), open }
++    }
++
++    #[inline]
++    pub(crate) fn mark(&mut self, kind: u64, name: &'static str) {
++        if let (Some(clock), Some(open)) = (self.clock, self.open.as_deref_mut()) {
++            clock.mark(open, kind, || name.to_owned());
++        }
++    }
++
++    /// A standalone upscaler trial has no submission callback. Never give its list to NR.
++    pub(crate) fn begin_nr(&mut self) -> bool {
++        let Some(open) = self.open.as_deref_mut() else { return false };
++        if open.native_nr.is_some() {
++            return false;
++        }
++        let Some(ticket) = crate::upscaler::native_nr::Pending::acquire(&open.list) else { return false };
++        open.native_nr = Some(ticket);
++        self.mark(NEURAL_RENDERING, "native neural rendering");
++        true
++    }
++}
+ 
+ pub(crate) struct Clock {
+     heap: ID3D12QueryHeap,
+@@ -255,6 +304,15 @@ impl Clock {
+             }
+             text.push(';');
+         }
++        // Include even tiny stages below the general report's top-N cutoff.
++        // These are subsets of graphics work, never additional elapsed time.
++        if s.kinds.contains_key(&(0, UPSCALER)) {
++            text.push_str(" upscale details (graphics queue):");
++            for (kind, label) in UPSCALE_STAGES {
++                let (ticks, count) = s.kinds.get(&(0, kind)).copied().unwrap_or_default();
++                text.push_str(&format!(" {label}={:.4}ms/{count}", ms(ticks)));
++            }
++        }
+         text
+     }
+ }
+@@ -336,6 +394,32 @@ mod tests {
+     use super::*;
+     use windows::core::Interface;
+ 
++    #[test]
++    fn nr_ticket_tracks_real_lists_without_timestamps_and_survives_discard() {
++        assert!(!Stages::default().begin_nr(), "a trial has no submission path");
++        let Some(gpu) = Gpu::get() else { return };
++        let mut submitted = None;
++        gpu.run(|list| {
++            let mut open = Open::new(list.clone(), 0, false);
++            let mut other = Open::new(list.clone(), 1, false);
++            let mut stage = Stages { clock: None, open: Some(&mut open) };
++            assert!(stage.begin_nr());
++            assert!(!stage.begin_nr(), "one callback per list");
++            assert!(open.marks.is_empty());
++            let mut another = Stages { clock: None, open: Some(&mut other) };
++            assert!(!another.begin_nr(), "overlap has to keep the RR picture");
++            drop(open);
++            assert!(another.begin_nr(), "a discarded list releases its reservation");
++            submitted = other.native_nr;
++            submitted.as_ref().unwrap().before_submit(&gpu.queue);
++        });
++        submitted.unwrap().submitted(&gpu.queue);
++        gpu.run(|list| {
++            let mut open = Open::new(list.clone(), 2, false);
++            assert!(Stages { clock: None, open: Some(&mut open) }.begin_nr(), "submission releases its reservation");
++        });
++    }
++
+     #[test]
+     fn names_go_into_a_list_in_place_of_timestamps() {
+         let Some(gpu) = Gpu::get() else { return };
+diff --git a/crates/hustler-pc/src/render/entries.rs b/crates/hustler-pc/src/render/entries.rs
+index b14054d443fd0449dbdae4d486dc06380397d78d..989cc84fd637811cebf3f7d2fdf07973bef9267c 100644
+--- a/crates/hustler-pc/src/render/entries.rs
++++ b/crates/hustler-pc/src/render/entries.rs
+@@ -54,7 +54,21 @@ impl Entries {
+     /// Those below `count`, rising.
+     #[inline(always)]
+     pub fn each(self, count: u32, mut f: impl FnMut(u32)) {
++        // The fallback is a contiguous table, including all grouped entries.
++        // Keep the original ascending order for callbacks with state.
++        if self == Self::ALL {
++            (0..count).for_each(f);
++            return;
++        }
+         let mut left = self.0;
++        if count <= Self::SINGLE {
++            left &= (1u64 << count) - 1;
++            while left != 0 {
++                f(left.trailing_zeros());
++                left &= left - 1;
++            }
++            return;
++        }
+         while left != 0 {
+             let bit = left.trailing_zeros();
+             left &= left - 1;
+@@ -165,6 +179,20 @@ impl Book {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn entry_walk_matches_membership_at_each_boundary() {
++        let mut mask = 0x082f_10ff_d0a3_3379u64;
++        for _ in 0..256 {
++            mask = mask.wrapping_mul(6364136223846793005).wrapping_add(1);
++            for count in (0..=34).chain([39, 40, 41, 279, 280, 281, 4096]) {
++                let entries = Entries(mask);
++                let mut got = Vec::new();
++                entries.each(count, |i| got.push(i));
++                assert_eq!(got, (0..count).filter(|&i| entries.has(i)).collect::<Vec<_>>());
++            }
++        }
++    }
++
+     #[test]
+     fn entries_are_counted_as_bits() {
+         let of = |e: Entries, count| {
+diff --git a/crates/hustler-pc/src/render/frames.rs b/crates/hustler-pc/src/render/frames.rs
+index 7c4686cba601ecdee3bbda288171a95819e63cd4..a4c63da304f0d4e34ec67b675e336e7d833ce2a4 100644
+--- a/crates/hustler-pc/src/render/frames.rs
++++ b/crates/hustler-pc/src/render/frames.rs
+@@ -172,6 +172,13 @@ pub(super) fn shown() {
+         tracing::info!("{past}{}", memory.map_or(String::new(), |memory| format!("; {}", super::card::memory_line(memory))));
+         slow.iter().for_each(|long| tracing::info!("{long}"));
+         let mut times: Vec<_> = SHOWN.back().take(past.frames as usize).map(ms).collect();
++        let [total, generated] = super::between::shown();
++        tracing::info!("frame counts rendered={} generated={} total={}", total - generated, generated, total);
++        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        if *TRACE.get_or_init(|| std::env::var("HUSTLER_CAPTURE_INTERVALS").as_deref() == Ok("1")) {
++            let us: Vec<_> = SHOWN.back().take(past.frames as usize).collect();
++            tracing::info!("render intervals us newest first {:?}", us);
++        }
+         crate::session::figures(&mut times, past.gone, past.draws, memory);
+     }
+ }
+diff --git a/crates/hustler-pc/src/render/hooks_upscale.rs b/crates/hustler-pc/src/render/hooks_upscale.rs
+index 5060f4dff88239447bd684845b3375a5baf7088f..bb83599ae801ad7e220be96bacdc8ed7615e706a 100644
+--- a/crates/hustler-pc/src/render/hooks_upscale.rs
++++ b/crates/hustler-pc/src/render/hooks_upscale.rs
+@@ -65,7 +65,7 @@ pub(crate) fn made<T>(list: &ID3D12GraphicsCommandList7, output: &Tex, sharp: Op
+ /// Has `f` record into a list of ours, at the place where the engine's thread is with its `list`. It gets the textures that are read, as shaders read
+ /// them, and the one that is written, as shaders write it. They stay until the card has run it. An error of `f`'s is the answer too. (If the picture is
+ /// to be sharpened, what is written is one of ours that is like the engine's.)
+-pub(crate) fn upscale<T>(list: usize, named: &Named, f: impl FnOnce(&ID3D12GraphicsCommandList7, [Option<&Tex>; 6], &Tex, Asked) -> Result<T, String>) -> Result<T, String> {
++pub(crate) fn upscale<T>(list: usize, named: &Named, f: impl FnOnce(&ID3D12GraphicsCommandList7, [Option<&Tex>; 6], &Tex, Asked, &mut clock::Stages<'_>) -> Result<T, String>) -> Result<T, String> {
+     let s = STATE.get().ok_or("there is no renderer")?;
+     // SAFETY: the calling thread's.
+     let (ctx, beside) = unsafe { with_open(list, s.frame_end.context(), crate::engine::second_context()) }?;
+@@ -86,17 +86,24 @@ pub(crate) fn upscale<T>(list: usize, named: &Named, f: impl FnOnce(&ID3D12Graph
+         };
+         let surfaces = named.surfaces.map(|drawn| s.r.surfaces.shown(&s.r, drawn));
+         let of_them = surfaces.iter().flatten().flat_map(|shown| shown.engines());
+-        let all: Vec<Arc<Tex>> = read.iter().flatten().chain([&written]).chain(of_them).cloned().collect();
++        let all = read.iter().flatten().chain([&written]).chain(of_them);
+         let sharp = named.sharp.and_then(|how| s.r.sharpener.lock().unwrap_or_else(|e| e.into_inner()).ready(&s.r, &written, read[3].as_deref(), how));
+-        let record = |list: &ID3D12GraphicsCommandList7| {
++        let record = |list: &ID3D12GraphicsCommandList7, stages: &mut clock::Stages<'_>| {
+             let asked = surfaces.as_ref().map(|s| s.as_ref().map_err(|why| *why));
+-            done = made(list, &written, sharp.as_ref(), |to| f(list, read.each_ref().map(Option::as_deref), to, asked));
++            done = made(list, &written, sharp.as_ref(), |to| {
++                let result = f(list, read.each_ref().map(Option::as_deref), to, asked, stages);
++                if result.is_ok() && sharp.is_some() {
++                    stages.mark(clock::SHARPEN, "post-upscale sharpening");
++                }
++                result
++            });
+             let (Ok(_), Some(about), [_, Some(depth), Some(motion), ..]) = (&done, named.moved, &read) else { return None };
++            stages.mark(clock::FG_INPUTS, "FG depth and motion copies");
+             // SAFETY: a list of ours that is open, with both at home; they are among those that stay until it has run.
+             unsafe { s.r.moved.copy(&s.r.textures, list, [depth, motion], about) }.map_err(|why| s.r.why(&why)).ok()
+         };
+         // SAFETY: as above.
+-        if !unsafe { r.aside_as(clock::UPSCALER, "the upscaler", &all, record) } {
++        if !unsafe { r.aside_as(clock::UPSCALER, "the upscaler", all, record) } {
+             done = Err("there is no list for it".into());
+         }
+     });
+diff --git a/crates/hustler-pc/src/render/layouts.rs b/crates/hustler-pc/src/render/layouts.rs
+index f725647ec360717cb75520550335f9f7c9cafce7..cb5c7565d9fff8b71806f90325685390bf71f06e 100644
+--- a/crates/hustler-pc/src/render/layouts.rs
++++ b/crates/hustler-pc/src/render/layouts.rs
+@@ -48,7 +48,14 @@ impl Layout {
+     fn uses(self) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
+         match self {
+             // (Read by anybody, and copied from and into.)
+-            Layout::Home => (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON),
++            Layout::Home => (
++                // COMMON textures here are SRVs or copy endpoints. Keep the full ordering scope
++                // but do not advertise unrelated write access to the driver on every transition.
++                D3D12_BARRIER_SYNC_ALL,
++                D3D12_BARRIER_ACCESS(
++                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_COPY_SOURCE.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0,
++                ),
++            ),
+             Layout::Written => (
+                 D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0),
+                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+@@ -235,26 +242,29 @@ fn put(list: &ID3D12GraphicsCommandList7, memory: bool, textures: &[D3D12_TEXTUR
+         AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+         AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+     };
+-    let mut groups = Vec::with_capacity(2);
++    let mut groups: [D3D12_BARRIER_GROUP; 2] = Default::default();
++    let mut used = 0;
+     if memory {
+-        groups.push(D3D12_BARRIER_GROUP {
++        groups[used] = D3D12_BARRIER_GROUP {
+             Type: D3D12_BARRIER_TYPE_GLOBAL,
+             NumBarriers: 1,
+             Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &all },
+-        });
++        };
++        used += 1;
+     }
+     if !textures.is_empty() {
+-        groups.push(D3D12_BARRIER_GROUP {
++        groups[used] = D3D12_BARRIER_GROUP {
+             Type: D3D12_BARRIER_TYPE_TEXTURE,
+             NumBarriers: textures.len() as u32,
+             Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: textures.as_ptr() },
+-        });
++        };
++        used += 1;
+     }
+-    if !groups.is_empty() {
++    if used != 0 {
+         // SAFETY: the arrays live for the call, the textures in the tracker's states.
+-        unsafe { list.Barrier(&groups) };
++        unsafe { list.Barrier(&groups[..used]) };
+     }
+-    !groups.is_empty()
++    used != 0
+ }
+ 
+ /// Has `f` record what shaders write into all of some textures that are at home, and brings them back there.
+@@ -340,17 +350,19 @@ pub(crate) struct Tracker {
+ 
+ impl Tracker {
+     /// Changes the layout of a part: one barrier where all of it was in one layout, else one for each subresource.
+-    fn turn(pending: &mut Pending, memory: &mut bool, state: &mut State, range: Range, to: impl Fn(usize) -> Layout) {
++    fn turn(pending: &mut Pending, memory: &mut bool, state: &mut State, range: Range, target_of: impl Fn(&[Layout], usize) -> Layout) {
++        // Borrow the requested layouts separately. Only now and wrote are updated.
++        let to = |i| target_of(&state.want, i);
+         let [mips, slices, _] = shape(&state.tex);
+         let resource = windows::core::Interface::as_raw(&state.tex.resource) as usize;
+         let twins = state.tex.twins.each_ref().map(|t| t.as_ref().map_or(0, |t| windows::core::Interface::as_raw(t) as usize));
+         let of = [mips, slices];
+         let mut each = range.each(mips, slices);
+         let Some(first) = each.next() else { return };
+-        state.wrote |= range.each(mips, slices).any(|i| to(i) != Layout::Home);
+         let (from, target) = (state.now[first], to(first));
+         let alike = each.all(|i| state.now[i] == from && to(i) == target);
+         if alike {
++            state.wrote |= target != Layout::Home;
+             if from != target {
+                 let whole = range == Range::whole(&state.tex);
+                 *memory |= pending.push(Change { resource, twins, of, from, to: target, range: (!whole).then_some(range) });
+@@ -360,6 +372,7 @@ impl Tracker {
+         }
+         for i in range.each(mips, slices) {
+             let (from, to) = (state.now[i], to(i));
++            state.wrote |= to != Layout::Home;
+             if from != to {
+                 *memory |= pending.push(Change { resource, twins, of, from, to, range: Some(Range::one(i as u32, mips, slices)) });
+                 state.now[i] = to;
+@@ -385,7 +398,7 @@ impl Tracker {
+         let state = self.entry(tex);
+         range.each(mips, slices).for_each(|i| state.want[i] = to);
+         if now {
+-            Self::turn(&mut self.pending, &mut self.memory, self.states.get_mut(&tex.id).expect("just there"), range, |_| to);
++            Self::turn(&mut self.pending, &mut self.memory, self.states.get_mut(&tex.id).expect("just there"), range, |_, _| to);
+         }
+         if self.bound.iter().any(|b| b.tex.id == tex.id) {
+             self.settled = false;
+@@ -421,16 +434,19 @@ impl Tracker {
+         }
+         if !same {
+             // What is no target any more goes back; what stays one keeps its layout.
+-            let before = std::mem::take(&mut self.bound);
++            let mut before = std::mem::take(&mut self.bound);
+             for b in before.iter().filter(|b| !targets.iter().any(|t| t.tex.id == b.tex.id && t.range == b.range)) {
+                 self.back(b);
+             }
+-            self.bound = targets.to_vec();
++            // Reuse the list's allocation when the set of render targets changes.
++            before.clear();
++            before.extend_from_slice(targets);
++            self.bound = before;
+         }
+         for b in targets {
+             self.entry(&b.tex);
+             let state = self.states.get_mut(&b.tex.id).expect("just there");
+-            Self::turn(&mut self.pending, &mut self.memory, state, b.range, |_| b.layout);
++            Self::turn(&mut self.pending, &mut self.memory, state, b.range, |_, _| b.layout);
+         }
+         self.settled = true;
+     }
+@@ -446,23 +462,21 @@ impl Tracker {
+ 
+     fn back(&mut self, b: &Bound) {
+         if let Some(state) = self.states.get_mut(&b.tex.id) {
+-            let want = state.want.clone();
+-            Self::turn(&mut self.pending, &mut self.memory, state, b.range, |i| want[i]);
++            Self::turn(&mut self.pending, &mut self.memory, state, b.range, |want, i| want[i]);
+         }
+     }
+ 
+     /// A command of ours (a copy) takes the part at home; [`Self::after_visit`] says that it is over.
+     pub(crate) fn visit(&mut self, tex: &Arc<Tex>, range: Range) {
+         if let Some(state) = self.states.get_mut(&tex.id) {
+-            Self::turn(&mut self.pending, &mut self.memory, state, range, |_| Layout::Home);
++            Self::turn(&mut self.pending, &mut self.memory, state, range, |_, _| Layout::Home);
+         }
+     }
+ 
+     /// What was at home for a command goes back to what the engine said.
+     pub(crate) fn after_visit(&mut self, tex: &Arc<Tex>, range: Range) {
+         if let Some(state) = self.states.get_mut(&tex.id) {
+-            let want = state.want.clone();
+-            Self::turn(&mut self.pending, &mut self.memory, state, range, |i| want[i]);
++            Self::turn(&mut self.pending, &mut self.memory, state, range, |want, i| want[i]);
+         }
+         if self.bound.iter().any(|b| b.tex.id == tex.id) {
+             self.settled = false;
+@@ -490,8 +504,8 @@ impl Tracker {
+         for state in self.states.values_mut() {
+             if state.want.iter().any(|w| *w != Layout::Home) {
+                 self.counts.entered += 1;
+-                let (whole, want) = (Range::whole(&state.tex), state.want.clone());
+-                Self::turn(&mut self.pending, &mut self.memory, state, whole, |i| want[i]);
++                let whole = Range::whole(&state.tex);
++                Self::turn(&mut self.pending, &mut self.memory, state, whole, |want, i| want[i]);
+             }
+         }
+     }
+@@ -504,7 +518,7 @@ impl Tracker {
+         self.memory = true;
+         for state in self.states.values_mut() {
+             let whole = Range::whole(&state.tex);
+-            Self::turn(&mut self.pending, &mut self.memory, state, whole, |_| Layout::Home);
++            Self::turn(&mut self.pending, &mut self.memory, state, whole, |_, _| Layout::Home);
+         }
+         written
+     }
+@@ -538,11 +552,27 @@ impl Tracker {
+         if self.pending.changes.is_empty() && !self.memory {
+             return;
+         }
+-        let changes = std::mem::take(&mut self.pending.changes);
+-        let mut starts = std::mem::take(&mut self.pending.before);
+-        starts.push(self.pending.batch);
+-        for (n, &from) in starts.iter().enumerate() {
+-            let of = &changes[from..starts.get(n + 1).copied().unwrap_or(changes.len())];
++        // Iterate the existing batch boundaries, including one empty batch for a memory-only barrier.
++        // Keep the backing stores for the next draw. D3D12 consumes the barrier arrays synchronously.
++        let changes = &self.pending.changes;
++        let starts = &self.pending.before;
++        for n in 0..=starts.len() {
++            let from = starts.get(n).copied().unwrap_or(self.pending.batch);
++            let to = if n == starts.len() { changes.len() } else { starts.get(n + 1).copied().unwrap_or(self.pending.batch) };
++            let of = &changes[from..to];
++            let memory = self.memory && n == 0;
++            if of.is_empty() {
++                self.counts.emitted += u64::from(put(list, memory, &[]));
++                continue;
++            }
++            if of.len() <= 8 && !of.iter().any(Change::hands_over) {
++                let mut local: [D3D12_TEXTURE_BARRIER; 8] = Default::default();
++                for (slot, c) in local.iter_mut().zip(of) {
++                    *slot = barrier(c.resource, c.from, c.to, c.range);
++                }
++                self.counts.emitted += u64::from(put(list, memory, &local[..of.len()]));
++                continue;
++            }
+             // What hands texels to twins or back has the copy between two barriers: both sides at home, then where they go.
+             let (mut before, mut after) = (Vec::with_capacity(of.len()), Vec::new());
+             for c in of {
+@@ -566,7 +596,7 @@ impl Tracker {
+                 }
+             }
+             let hands = of.iter().filter(|c| c.hands_over()).count() as u64;
+-            self.counts.emitted += u64::from(put(list, self.memory && n == 0 || hands != 0, &before));
++            self.counts.emitted += u64::from(put(list, memory || hands != 0, &before));
+             if hands != 0 {
+                 of.iter().filter(|c| c.hands_over()).for_each(|c| hand_over(list, c));
+                 self.counts.handed += hands;
+@@ -574,6 +604,8 @@ impl Tracker {
+             }
+         }
+         self.counts.textures += changes.len() as u64;
++        self.pending.changes.clear();
++        self.pending.before.clear();
+         self.filled &= !self.memory;
+         self.memory = false;
+         self.pending.batch = 0;
+diff --git a/crates/hustler-pc/src/render/mod.rs b/crates/hustler-pc/src/render/mod.rs
+index b6c36516d0d5d83547b3eb945e2d213266f31eba..c64446cf20176580c1365c44b21a09b3a2b08754 100644
+--- a/crates/hustler-pc/src/render/mod.rs
++++ b/crates/hustler-pc/src/render/mod.rs
+@@ -144,7 +144,7 @@ pub(crate) use hooks::upscale::{Asked, Named, upscale};
+ pub(crate) use sharpen::Sharp;
+ pub(crate) use moved::{About, Moved, take as take_moved, want as want_moved, wanted as wants_moved};
+ pub use prepare::{compile_everything, only_compiles};
+-pub(crate) use screen::{Use, barrier};
++pub(crate) use screen::{Use, barrier, barriers};
+ pub use start::{Places, install};
+ pub(crate) use surfaces::{Shown as Surfaces, want as want_surfaces};
+ 
+diff --git a/crates/hustler-pc/src/render/pack.rs b/crates/hustler-pc/src/render/pack.rs
+index 8a6136193094213ac465de48ccbb332556d2fee7..03d8863c9963f3182096167b3fab6b77ae509ab8 100644
+--- a/crates/hustler-pc/src/render/pack.rs
++++ b/crates/hustler-pc/src/render/pack.rs
+@@ -542,4 +542,40 @@ pub(crate) mod tests {
+         assert!(refused.is_empty());
+         assert_eq!(count.values().sum::<usize>(), pack.programs().count());
+     }
++
++    /// Validate an optional per-pack read index against the actual root metadata, not just the file header.
++    #[test]
++    #[ignore = "requires a shader pack and a matching optional table-read index"]
++    fn direct_read_index_round_trip() {
++        use super::super::plan::Source;
++        let file = real();
++        let index = file.with_file_name(format!("{}-entries.bin", file.file_stem().unwrap().to_string_lossy()));
++        let data = std::fs::read(index).unwrap();
++        let registered = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
++        let pairs = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
++        let pack = Pack::open(&file).unwrap();
++        let (mut matches, mut reads, mut fallback) = (0, 0, 0);
++        for (hash, stage) in pack.programs() {
++            let p = pack.program(hash, stage).unwrap();
++            let Some(entries) = pack.entries(hash, stage, &p.code) else {
++                fallback += 1;
++                continue;
++            };
++            assert!(!entries.is_empty());
++            assert!(entries.windows(2).all(|w| w[0] < w[1]));
++            let mut altered = [0u8; 12];
++            altered.copy_from_slice(&p.code[..12]);
++            altered[4] ^= 1;
++            assert!(pack.entries(hash, stage, &altered).is_none());
++            for &(slot, entry) in &entries {
++                assert!(p.bindings.words.iter().any(|(_, w)| matches!(*w, Source::Table { slot: s, .. } if s == slot)));
++                assert!(entry <= 4095);
++            }
++            matches += 1;
++            reads += entries.len();
++        }
++        println!("{matches} programs with {reads} read pairs, {fallback} full fallbacks");
++        assert!(matches > 0);
++        assert_eq!((registered, pairs), (matches, reads));
++    }
+ }
+diff --git a/crates/hustler-pc/src/render/recorder.rs b/crates/hustler-pc/src/render/recorder.rs
+index e81665916764a5d1410fe52df0972701eea3a255..5783a3f671f046f2be18b8737286193a895ba87d 100644
+--- a/crates/hustler-pc/src/render/recorder.rs
++++ b/crates/hustler-pc/src/render/recorder.rs
+@@ -94,12 +94,14 @@ pub(crate) struct Open {
+     pub(crate) back: Vec<Delivery>,
+     /// What somebody gets to know when it goes to the card ([`moved`]).
+     pub(crate) carries: Option<Arc<Moved>>,
++    /// This exact command list needs an NR submission notification on its own queue.
++    pub(crate) native_nr: Option<crate::upscaler::native_nr::Pending>,
+ }
+ 
+ impl Open {
+     /// One with nothing in it.
+     pub(crate) fn new(list: ID3D12GraphicsCommandList7, number: usize, beside: bool) -> Open {
+-        Open { list, number, name: 0, beside, job: 0, marks: Vec::new(), crumbs: Vec::new(), names: Vec::new(), strays: Vec::new(), back: Vec::new(), carries: None }
++        Open { list, number, name: 0, beside, job: 0, marks: Vec::new(), crumbs: Vec::new(), names: Vec::new(), strays: Vec::new(), back: Vec::new(), carries: None, native_nr: None }
+     }
+ 
+     /// The list goes out: what it reads that nobody has said is written, is written now.
+@@ -702,8 +704,8 @@ impl Set {
+ 
+     /// The words at a parameter as they were set last.
+     #[inline]
+-    fn words_at(&self, param: u32) -> Option<&[u32; 64]> {
+-        self.blocks.iter().position(|b| b.0 == param).map(|n| &self.words[n])
++    fn words_at(&self, param: u32, count: u8) -> Option<&[u32; 64]> {
++        self.blocks.iter().position(|b| *b == (param, u32::from(count))).map(|n| &self.words[n])
+     }
+ 
+     /// The constants at a parameter are to be these. Whether they are already.
+@@ -1176,7 +1178,7 @@ impl Recorder {
+     pub(crate) unsafe fn aside(&mut self, textures: &[Arc<Tex>], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
+         // SAFETY: the caller's.
+         unsafe {
+-            self.aside_as(clock::ASIDE, "lists of our own", textures, |list| {
++            self.aside_as(clock::ASIDE, "lists of our own", textures.iter(), |list, _| {
+                 f(list);
+                 None
+             })
+@@ -1187,19 +1189,29 @@ impl Recorder {
+     ///
+     /// # Safety
+     /// See [`Self::begin`].
+-    pub(crate) unsafe fn aside_as(&mut self, kind: u64, name: &str, textures: &[Arc<Tex>], f: impl FnOnce(&ID3D12GraphicsCommandList7) -> Option<Arc<Moved>>) -> bool {
++    pub(crate) unsafe fn aside_as<'t>(
++        &mut self,
++        kind: u64,
++        name: &str,
++        textures: impl Iterator<Item = &'t Arc<Tex>> + Clone,
++        f: impl FnOnce(&ID3D12GraphicsCommandList7, &mut clock::Stages<'_>) -> Option<Arc<Moved>>,
++    ) -> bool {
+         self.end();
+         // SAFETY: the caller's.
+         if !unsafe { self.begin() } {
+             return false;
+         }
+-        textures.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
++        // The caller owns all referenced textures throughout both visits. Clone only
++        // the borrowed iterator, avoiding a per-frame Vec and extra Arc increments.
++        textures.clone().for_each(|t| self.tracker.visit(t, Range::whole(t)));
+         self.mark(kind, || name.into());
+         let list = self.list();
+         self.tracker.emit(&list);
+-        let carries = f(&list);
+-        self.open.iter_mut().for_each(|open| open.carries = carries.clone());
+-        textures.iter().for_each(|t| self.tracker.after_visit(t, Range::whole(t)));
++        let carries = f(&list, &mut clock::Stages::on(self.open.as_mut()));
++        if let Some(open) = &mut self.open {
++            open.carries = carries;
++        }
++        textures.for_each(|t| self.tracker.after_visit(t, Range::whole(t)));
+         self.tracker.memory();
+         self.worked = true;
+         self.end();
+@@ -2685,10 +2697,16 @@ impl Recorder {
+             }
+             let Some((at, count)) = stage.words else { return };
+             let (WordsAt::Constants { param } | WordsAt::View { param } | WordsAt::Table { param }) = at;
+-            let was = if others == u32::MAX { None } else { self.sets[n].words_at(param) };
++            let was = if others == u32::MAX { None } else { self.sets[n].words_at(param, count) };
++            let sources = laid.list(stage, Of::Words);
++            // The signature, plan, block length and source tables all match. No constants,
++            // shifts or other per-draw values means there is nothing to rebuild or compare.
++            if was.is_some() && sources.iter().all(|v| v.what & word::TABLE != 0 && is_set(v)) {
++                return;
++            }
+             // (Of the ones before, those that come out of a table that is still the same are right.)
+             let (mut words, kept) = (was.copied().unwrap_or([0; 64]), was.is_some());
+-            for v in laid.list(stage, Of::Words) {
++            for v in sources {
+                 if kept && v.what & word::TABLE != 0 && is_set(v) {
+                     continue;
+                 }
+diff --git a/crates/hustler-pc/src/render/recorder_tests.rs b/crates/hustler-pc/src/render/recorder_tests.rs
+index fbcdd2304edbcb615aa24bf7f6cd30ed7151c05d..fbb81838c51c97927cce8fa2e9adff4e1ea44248 100644
+--- a/crates/hustler-pc/src/render/recorder_tests.rs
++++ b/crates/hustler-pc/src/render/recorder_tests.rs
+@@ -71,7 +71,11 @@ impl Lists for AtOnce {
+         listing::ran(open.name, 0);
+         open.goes(&self.space).expect("what the list reads");
+         let seen = self.space.mapper().before(&self.gpu.queue).expect("what the list reads");
+-        self.gpu.execute(&open.list);
++        if let Some(ticket) = open.native_nr.take() {
++            self.gpu.execute_with_nr(&self.gpu.queue, &open.list, Some(ticket));
++        } else {
++            self.gpu.execute(&open.list);
++        }
+         drop(allocator);
+         open.back.iter_mut().for_each(|d| d.seen = seen);
+         self.returns.deliver(open.back);
+diff --git a/crates/hustler-pc/src/render/screen.rs b/crates/hustler-pc/src/render/screen.rs
+index d964db6ddb734d5f1bb814fb9898515d30d8bfa8..2833b136c3a39e2ac4ef069712c3cb75150a3a1a 100644
+--- a/crates/hustler-pc/src/render/screen.rs
++++ b/crates/hustler-pc/src/render/screen.rs
+@@ -290,8 +290,14 @@ fn show_in_time(state: &Mutex<State>) {
+         let (fence, reflex, in_turn) = (s.air.fence.clone(), s.reflex, s.works == Works::InTurn);
+         let side = s.apart.as_ref().map(|a| a.side.air.fence.clone());
+         drop(s);
+-        let there = wait(&fence, through);
+-        // The steps go by what the next frame stands behind: what is made in its turn is part of that, what is made beside the drawing is not.
++        // A generated picture proves that make submitted its list and signalled the later
++        // fence. Only on the shared queue does that also cover the engine's earlier signal.
++        // A failed/skipped generation may leave an old side fence, so retain both waits then.
++        let there = if in_turn && pictures > 1 && side.is_some() {
++            Ok(())
++        } else {
++            wait(&fence, through)
++        };
+         if !in_turn {
+             reflex.hold.finished(handed, Instant::now());
+         }
+@@ -602,16 +608,20 @@ impl State {
+         }
+         // SAFETY: an open list of ours; all of it is at home, and lives until the list has run. Nobody is at the copies any more when it does (see above).
+         unsafe {
+-            copy(&list, laid.under.texture, &there.picture);
++            let scene = (laid.under.texture, &there.picture);
+             if let (Some(part), Some((to, ..))) = (&laid.over, &there.over) {
+-                copy(&list, part.texture, to);
++                copies(&list, [scene, (part.texture, to)]);
++            } else {
++                copies(&list, [scene]);
+             }
+         }
+         self.air.all[n].pictures.extend([Some(picture), over].into_iter().flatten().cloned());
+         self.covered += u64::from(over.is_some());
+         // (Lists of the engine's that come behind this one write again what those of the frame before were made of: see `SETS` of `moved.rs`.)
+         // SAFETY: a fence of ours, and a list that has gone to the card.
+-        unsafe { self.queue.Wait(&apart.side.air.fence, apart.side.air.n) }.map_err(err("a present"))?;
++        if apart.side.separate {
++            unsafe { self.queue.Wait(&apart.side.air.fence, apart.side.air.n) }.map_err(err("a present"))?;
++        }
+         self.air.fly(n, &self.queue)?;
+         let through = self.air.n;
+         let newest = Newest { picture: &there.picture, size: kept.of.drawn, format: kept.of.format, bright: laid.under.bright, follows, list: 0, through: 0 };
+@@ -768,7 +778,6 @@ pub(crate) enum Use {
+     Shown,
+     Target,
+     CopiedFrom,
+-    CopiedInto,
+     /// Read, or written, by programs that are no drawing.
+     Read,
+     Written,
+@@ -782,7 +791,6 @@ impl Use {
+             Use::Shown => (D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_LAYOUT_PRESENT),
+             Use::Target => (D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
+             Use::CopiedFrom => (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COPY_SOURCE),
+-            Use::CopiedInto => (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_LAYOUT_COPY_DEST),
+             Use::Read => (D3D12_BARRIER_SYNC_NON_PIXEL_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+             Use::Written => (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
+             Use::Home => (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COMMON),
+@@ -793,22 +801,31 @@ impl Use {
+ /// # Safety
+ /// An open list; `buffer` lives until it has run.
+ pub(crate) unsafe fn barrier(list: &ID3D12GraphicsCommandList7, buffer: &ID3D12Resource, from: Use, to: Use) {
+-    let ((sync, access, layout), (next, wants, then)) = (from.api(), to.api());
+-    let one = [D3D12_TEXTURE_BARRIER {
+-        SyncBefore: sync,
+-        SyncAfter: next,
+-        AccessBefore: access,
+-        AccessAfter: wants,
+-        LayoutBefore: layout,
+-        LayoutAfter: then,
+-        // SAFETY: a borrowed pointer the barrier never releases.
+-        pResource: unsafe { std::mem::transmute_copy(buffer) },
+-        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+-        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+-    }];
++    // SAFETY: the caller's.
++    unsafe { barriers(list, [(buffer, from, to)]) };
++}
++
++/// # Safety
++/// Same as barrier. All resources in this transition batch must be distinct.
++pub(crate) unsafe fn barriers<const N: usize>(list: &ID3D12GraphicsCommandList7, batch: [(&ID3D12Resource, Use, Use); N]) {
++    let one = batch.map(|(buffer, from, to)| {
++        let ((sync, access, layout), (next, wants, then)) = (from.api(), to.api());
++        D3D12_TEXTURE_BARRIER {
++            SyncBefore: sync,
++            SyncAfter: next,
++            AccessBefore: access,
++            AccessAfter: wants,
++            LayoutBefore: layout,
++            LayoutAfter: then,
++            // SAFETY: a borrowed pointer the barrier never releases.
++            pResource: unsafe { std::mem::transmute_copy(buffer) },
++            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
++            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
++        }
++    });
+     let group = [D3D12_BARRIER_GROUP {
+         Type: D3D12_BARRIER_TYPE_TEXTURE,
+-        NumBarriers: 1,
++        NumBarriers: N as u32,
+         Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: one.as_ptr() },
+     }];
+     // SAFETY: the caller's.
+@@ -819,18 +836,21 @@ pub(crate) unsafe fn barrier(list: &ID3D12GraphicsCommandList7, buffer: &ID3D12R
+ ///
+ /// # Safety
+ /// As [`barrier`]; both are at home, and are left there.
+-unsafe fn copy(list: &ID3D12GraphicsCommandList7, from: &ID3D12Resource, to: &ID3D12Resource) {
+-    let first = D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 };
+-    // SAFETY: the caller's; pointers that are borrowed for the call.
++unsafe fn copies<const N: usize>(list: &ID3D12GraphicsCommandList7, pairs: [(&ID3D12Resource, &ID3D12Resource); N]) {
++    // SAFETY: the scene and UI use distinct staging textures. Borrowed locations live through each call.
+     unsafe {
+-        let [from, into] = [from, to].map(|t| D3D12_TEXTURE_COPY_LOCATION {
+-            pResource: std::mem::transmute_copy(t),
+-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+-            Anonymous: first,
+-        });
+-        barrier(list, to, Use::Home, Use::CopiedInto);
+-        list.CopyTextureRegion(&into, 0, 0, 0, &from, None);
+-        barrier(list, to, Use::CopiedInto, Use::Home);
++        // Each distinct destination is idle after the slot fence above. This
++        // is its first and only access in this ExecuteCommandLists scope.
++        // Enhanced barriers allow both copy accesses in COMMON. Air::fly
++        // submits just this list, before the next reader can be submitted.
++        for (from, to) in pairs {
++            let [from, into] = [from, to].map(|t| D3D12_TEXTURE_COPY_LOCATION {
++                pResource: std::mem::transmute_copy(t),
++                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
++            });
++            list.CopyTextureRegion(&into, 0, 0, 0, &from, None);
++        }
+     }
+ }
+ 
+diff --git a/crates/hustler-pc/src/render/screen_grade_tests.rs b/crates/hustler-pc/src/render/screen_grade_tests.rs
+index c896644436cb30a9e48e39da04485f4a8d0be638..08df319ee76b27ef926dabf2d6b788dee6003b3a 100644
+--- a/crates/hustler-pc/src/render/screen_grade_tests.rs
++++ b/crates/hustler-pc/src/render/screen_grade_tests.rs
+@@ -520,7 +520,7 @@ fn only_a_picture_in_hdr_is_graded_and_nothing_that_lies_over_it() {
+     let (scene, over) = (0x100usize, 0x200usize);
+     let picture = |x: u32, y: u32| packed([x * 60, y * 130, 500]);
+     // Nothing, all of a colour, half of one.
+-    let interface = |x: u32, _: u32| [0, 0xff30_60c0, 0x8000_4020, 0][x as usize % 4];
++    let interface = |x: u32, _: u32| [0, 0xff30_60c0, 0x8000_4020, 0x0003_0201][x as usize % 4];
+     let made = |x: u32, y: u32| packed([y * 100, 400, x * 50]);
+     let _held = [texture(&gpu, &textures, scene, [16, 8], 24, picture), texture(&gpu, &textures, over, [16, 8], 28, interface)];
+     // (The one for a bright screen comes second.)
+diff --git a/crates/hustler-pc/src/render/space.rs b/crates/hustler-pc/src/render/space.rs
+index b5dd04d81d8715497dc1b9bfd5e521fb267f2617..d3d67c68671900170e0f76e2ff29f8721e31b4e5 100644
+--- a/crates/hustler-pc/src/render/space.rs
++++ b/crates/hustler-pc/src/render/space.rs
+@@ -489,9 +489,16 @@ impl Space {
+         unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut o16).cast(), size_of_val(&o16) as u32) }
+             .map_err(err("options 16"))?;
+         if !o16.GPUUploadHeapSupported.as_bool() {
+-            return Err("the processor does not reach this card's memory (resizable BAR is off)".into());
++            return Err("GPU_UPLOAD unavailable in OPTIONS16".into());
+         }
+-        Self::made(device, true)
++        // Some drivers advertise the heap type but decline the placed buffer or its mapping.
++        // Make the first real tile heap now, before any addresses depend on the choice.
++        let space = Self::made(device, true)?;
++        let first = space.heap_of(HEAP, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, true)?;
++        Self::deal(&mut space.lock(), first);
++        space.counts.ahead.fetch_add(1, Relaxed);
++        tracing::info!(bytes = HEAP, "PC renderer: GPU_UPLOAD first engine heap allocated and CPU-mapped, direct buffer writes active");
++        Ok(space)
+     }
+ 
+     /// Whether the processor writes the engine's buffers in the card's memory itself.
+@@ -1624,8 +1631,11 @@ impl Space {
+         }
+         let whole = self.whole(&heap, bytes)?;
+         let mut cpu = std::ptr::null_mut();
+-        // SAFETY: the whole heap as one buffer gives the processor's address of it, mapped for good.
+-        unsafe { whole.Map(0, None, Some(&mut cpu)) }.map_err(err("a heap's mapping"))?;
++        // SAFETY: the whole heap as one buffer gives the processor's address of it, mapped for write only.
++        unsafe { whole.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut cpu)) }.map_err(err("a heap's mapping"))?;
++        if cpu.is_null() {
++            return Err("GPU_UPLOAD mapping returned a null address".into());
++        }
+         Ok(Heap { heap, cpu: cpu as usize, _whole: Some(whole) })
+     }
+ 
+@@ -1821,6 +1831,27 @@ mod tests {
+         (0..len).map(|i| (i.wrapping_mul(31).wrapping_add(n as u32 * 0x9e37) >> 3) as u8 ^ n as u8).collect()
+     }
+ 
++    #[test]
++    #[ignore = "Requires a separate --exact process with LARP_PC_RESIZABLE_BAR=1 and GPU_UPLOAD support"]
++    fn gpu_upload_across_tile_heaps() {
++        assert!(std::env::args().any(|arg| arg == "--exact"), "run this test in isolation before any D3D12 device is created");
++        assert_eq!(std::env::var("LARP_PC_RESIZABLE_BAR").as_deref(), Ok("1"));
++        // SAFETY: the isolated test starts with no D3D12 device.
++        unsafe { crate::start::request_gpu_upload() };
++        let gpu = Gpu::get().expect("a D3D12 device");
++        let space = Space::reaching(&gpu.device).expect("direct writes must work for this test");
++        let address = (5 << 30) + GRANULE - 256;
++        let len = HEAP + 512;
++        for round in 1..=2 {
++            let bytes = bytes_of(round, len as u32);
++            // SAFETY: the vector owns all the input bytes for the duration of the call.
++            unsafe { space.write(address, bytes.as_ptr(), len) }.expect("write across two CPU-mapped heaps");
++            space.mapper.settle();
++            assert!(gpu.read_space(&space, address, len) == bytes, "GPU copy differs in round {round}");
++        }
++        println!("{}", space.line());
++    }
++
+     #[test]
+     fn what_lies_high_has_a_short_address_with_the_same_bytes() {
+         let Some(gpu) = Gpu::get() else { return };
+diff --git a/crates/hustler-pc/src/render/start.rs b/crates/hustler-pc/src/render/start.rs
+index 72f43e60102b51fae540ed2e41bcc51dde2dba7b..fb36ef8323d5a9f4d0badb445665724f160faa03 100644
+--- a/crates/hustler-pc/src/render/start.rs
++++ b/crates/hustler-pc/src/render/start.rs
+@@ -152,7 +152,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
+     let pack = Arc::new(Pack::whole(&places.programs, Wants::here(card::maker(&device)))?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into)));
+     let most = std::env::var("LARP_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
+     let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most).knowing(folder.as_deref().and_then(|at| Names::by_address(at, &device)));
+-    let space = Arc::new(if in_place(*reached) { Space::reaching(&device)? } else { Space::new(&device)? });
++    let space = Arc::new(buffer_space(&device, *reached)?);
+     let textures = Arc::new(Textures::new(&device)?);
+     let tables = Arc::new(space.near(TABLES)?);
+     let files = Files::new(&device)?;
+@@ -272,18 +272,21 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
+     Ok(())
+ }
+ 
+-/// Whether the processor writes the engine's buffers in the card's own memory itself: only if it is asked for (`LARP_PC_RESIZABLE_BAR=1`), and the PC can.
+-fn in_place(reached: bool) -> bool {
+-    let asked = std::env::var("LARP_PC_RESIZABLE_BAR").is_ok_and(|v| v.trim() == "1");
+-    match (asked, reached) {
+-        (true, true) => tracing::info!("PC renderer: the processor writes the engine's buffers in the card's memory itself (LARP_PC_RESIZABLE_BAR)"),
+-        (true, false) => tracing::warn!("PC renderer: LARP_PC_RESIZABLE_BAR is set, and this PC cannot do that: the card copies the engine's buffers as it does without"),
+-        (false, _) => tracing::info!(
+-            "PC renderer: no memory is shared with the processor: what the engine writes goes to the card in copies of its own ({})",
+-            if reached { "Resizable BAR is there and not used: LARP_PC_RESIZABLE_BAR=1" } else { "this PC has no Resizable BAR" }
+-        ),
++/// Pick one backing strategy before the renderer publishes any buffer addresses.
++fn buffer_space(device: &ID3D12Device, reached: bool) -> Result<Space, String> {
++    if std::env::var("LARP_PC_RESIZABLE_BAR").as_deref() == Ok("1") {
++        if reached {
++            match Space::reaching(device) {
++                Ok(space) => return Ok(space),
++                Err(why) => tracing::warn!(%why, "PC renderer: GPU_UPLOAD preflight failed, using staged copies"),
++            }
++        } else {
++            tracing::warn!("PC renderer: this D3D12 device did not advertise GPU_UPLOAD in OPTIONS16, using staged copies");
++        }
++    } else {
++        tracing::info!(gpu_upload_supported = reached, "PC renderer: staged buffer copies selected");
+     }
+-    asked && reached
++    Space::new(device)
+ }
+ 
+ /// How long a draw waits, by `LARP_PC_RENDER_WAIT`: so many milliseconds. What is no number changes nothing.
+diff --git a/crates/hustler-pc/src/render/structures.rs b/crates/hustler-pc/src/render/structures.rs
+index 3a10ec9b9ad858a0345f4f6b4db0c7beeb82a247..2f53c55fea74d0c308b0fbbbe184a412b0221652 100644
+--- a/crates/hustler-pc/src/render/structures.rs
++++ b/crates/hustler-pc/src/render/structures.rs
+@@ -48,11 +48,88 @@ struct Run {
+ #[derive(Default)]
+ struct Batch {
+     unpacking: Vec<Run>,
++    reused: u64,
++    saved_groups: u64,
+     /// What reads the same as the builds.
+     beside: Vec<Run>,
+     builds: Vec<Build>,
+ }
+ 
++fn reuse_geometry() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| std::env::var("HUSTLER_UNPACK_REUSE").is_ok_and(|s| s.trim() == "1"))
++}
++
++impl Batch {
++    /// The bench is private to this batch. Both the position pass and the acceleration
++    /// structure builder only read each result, after the same unpack barrier. The last
++    /// few runs double as a bounded lookup table, discarded by finish before bench reuse.
++    fn geometry(&mut self, reuse: bool, step: Step, from: u64, words: [u32; 5], groups: u32, allocate: impl FnOnce() -> u64) -> u64 {
++        assert!(matches!(step, Step::Triangles | Step::Corners));
++        if reuse && groups != 0
++            && let Some(old) = self.unpacking.iter().rev().take(8).find(|r| {
++                r.step == step && r.from == [from; 2] && r.groups == groups && r.beside == 0 && r.words.as_slice() == words
++            })
++        {
++            self.reused += 1;
++            self.saved_groups += u64::from(groups);
++            return old.to;
++        }
++        let to = allocate();
++        self.unpacking.push(Run { step, from: [from; 2], words: words.to_vec(), to, beside: 0, groups });
++        to
++    }
++
++    /// Once per batch, only in the experiment. Approximate totals across recording threads.
++    fn report_reuse(&self, issued: u64) {
++        static REQUESTS: AtomicU64 = AtomicU64::new(0);
++        static REUSED: AtomicU64 = AtomicU64::new(0);
++        static GROUPS: AtomicU64 = AtomicU64::new(0);
++        if issued == 0 || !reuse_geometry() {
++            return;
++        }
++        if self.reused != 0 {
++            REUSED.fetch_add(self.reused, Relaxed);
++            GROUPS.fetch_add(self.saved_groups, Relaxed);
++        }
++        let count = issued + self.reused;
++        let before = REQUESTS.fetch_add(count, Relaxed);
++        if before == 0 || before / 16384 != (before + count) / 16384 {
++            tracing::info!(
++                "PC renderer: geometry unpack reuse: {} requests, {} dispatches and {} groups saved",
++                before + count, REUSED.load(Relaxed), GROUPS.load(Relaxed)
++            );
++        }
++    }
++}
++
++#[cfg(test)]
++#[test]
++fn geometry_reuse_needs_the_same_batch_source_program_and_arguments() {
++    let mut b = Batch::default();
++    let args = [256, 4, 4096, 32, 0];
++    let va = 0x1000;
++    let step = Step::Triangles;
++    assert_eq!(b.geometry(true, step, va, args, 2, || 256), 256);
++    assert_eq!(b.geometry(true, step, va, args, 2, || panic!("duplicate allocation")), 256);
++    assert_eq!(b.geometry(false, step, va, args, 2, || 512), 512);
++    assert_eq!(b.geometry(true, Step::Corners, va, args, 2, || 768), 768);
++    assert_eq!(b.geometry(true, step, va + 16, args, 2, || 1024), 1024);
++    assert_eq!(b.geometry(true, step, va, args, 3, || 1280), 1280);
++    for i in 0..args.len() {
++        let mut other = args;
++        other[i] += 1;
++        let to = 1536 + 256 * i as u64;
++        assert_eq!(b.geometry(true, step, va, other, 2, || to), to);
++    }
++    assert_eq!((b.reused, b.saved_groups, b.unpacking.len()), (1, 2, 10));
++    // Neither an evicted run nor an allocation from a finished batch can be reused.
++    assert_eq!(b.geometry(true, step, va, args, 2, || 3072), 3072);
++    let _finished = std::mem::take(&mut b);
++    assert_eq!(b.geometry(true, step, va, args, 2, || 3328), 3328);
++    assert_eq!((b.reused, b.saved_groups, b.unpacking.len()), (0, 0, 1));
++}
++
+ struct Build {
+     to: u64,
+     of: Inputs,
+@@ -317,26 +394,24 @@ impl Recorder {
+         let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small), top };
+         let place = all.built(job.to, is, kept, top);
+ 
++        let reuse = !geometries.is_empty() && reuse_geometry();
+         let mut first = 0;
+         for (i, (g, &[mut numbers_at, mut corners_at])) in geometries.iter().zip(&places).enumerate() {
+             let [numbers, corners] = g.unpacked();
+             if numbers != 0 {
+-                let to = self.bench(numbers);
+                 let (from, at) = split(numbers_at);
+                 let end = self.end_of(g.numbers_at(), at);
+-                let words = vec![g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
+-                batch.unpacking.push(Run { step: Step::Triangles, words, from: [from; 2], to, beside: 0, groups: g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD) });
+-                numbers_at = to;
++                let words = [g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
++                let groups = g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD);
++                numbers_at = batch.geometry(reuse, Step::Triangles, from, words, groups, || self.bench(numbers));
+             } else if g.turned() {
+                 r.why("a geometry whose triangles are turned and not packed");
+             }
+             if corners != 0 {
+-                let to = self.bench(corners);
+                 let (from, at) = split(corners_at - SMALL_HEAD);
+                 let end = self.end_of(g.corners_at() - SMALL_HEAD, at);
+-                let words = vec![g.counts().1, at, end, g.stride() as u32, 0];
+-                batch.unpacking.push(Run { step: Step::Corners, words, from: [from; 2], to, beside: 0, groups: g.counts().1.div_ceil(THREADS) });
+-                corners_at = to;
++                let words = [g.counts().1, at, end, g.stride() as u32, 0];
++                corners_at = batch.geometry(reuse, Step::Corners, from, words, g.counts().1.div_ceil(THREADS), || self.bench(corners));
+             }
+             // (Rows of four floats, in the record itself.)
+             let rows = match g.transform() {
+@@ -491,7 +566,9 @@ impl Recorder {
+             if !batch.unpacking.is_empty() {
+                 run(&batch.unpacking);
+                 rays::barrier(&list);
+-                r.rays.counts.unpacked.fetch_add(batch.unpacking.iter().filter(|r| r.step != Step::Instances).count() as u64, Relaxed);
++                let issued = batch.unpacking.iter().filter(|r| r.step != Step::Instances).count() as u64;
++                r.rays.counts.unpacked.fetch_add(issued, Relaxed);
++                batch.report_reuse(issued);
+             }
+             run(&batch.beside);
+             for b in &batch.builds {
+diff --git a/crates/hustler-pc/src/render/structures_tests.rs b/crates/hustler-pc/src/render/structures_tests.rs
+index 5051562b6e31ea0b9736ac447c328f32bd056f23..3f6f28b8426eb18c29b116b742964c328b02beac 100644
+--- a/crates/hustler-pc/src/render/structures_tests.rs
++++ b/crates/hustler-pc/src/render/structures_tests.rs
+@@ -502,3 +502,41 @@ fn what_many_builds_cost_the_card() {
+         }
+     }
+ }
++
++/// Both BLAS read the same packed stream, but occupy different addresses
++/// and are reached via distinct top-level transforms and instance IDs.
++#[test]
++fn shared_geometry_preserves_the_hits_of_both_instances() {
++    let Some(mut s) = Scene::new() else { return };
++    let small = HIGH + 0x800;
++    let head = [1.0f32.to_bits(), 0, (-1f32).to_bits(), 0, 0.5f32.to_bits(), 0.25f32.to_bits(), 1f32.to_bits(), 0];
++    let one = |[x, y, z]: [f32; 3]| {
++        let n = [((z - 1.0) / 0.5) as u32, (y / 0.25) as u32, (x + 1.0) as u32];
++        [n[0] << 8 | n[1] & 0xff, n[2] << 16 | n[1] >> 8]
++    };
++    s.d.write(small, &head);
++    let own: Vec<u32> = [corners(0.0, 3.0), corners(1.0, 4.0)].concat().into_iter().flat_map(one).collect();
++    s.d.write(small + 32, &own);
++    let packed = HIGH + 0xc04;
++    // Two blocks: the numbers of the first begin at 1, those of the second at 4. Triangle 0 from the second, 1 from the first.
++    let blocks = [2, 2, 9, 0, 1, 0, 0, 0, 4, 0, 0, 1 << 21 | 1 << 7 | 2 << 14, 1 << 7 | 2 << 14];
++    s.d.write(packed, &blocks);
++    s.d.write(packed + 52, &[7, 1 | 2 << 16, 3 | 4 << 16, 5]);
++    let own = s.geometry([53, 16], [6, 6], 0, packed, small + 32, 8);
++    let (a, aa) = s.record(4, &[own], 0);
++    let (b, bb) = s.record(4, &[own], 0);
++    assert_ne!(aa, bb);
++    let before = s.d.r.rays.counts.unpacked.load(Relaxed);
++    // SAFETY: both inputs and outputs are live records of this scene.
++    unsafe { s.d.rec.build(&[a, b], &[aa, bb], &[0, 0]) };
++    let after = s.d.r.rays.counts.unpacked.load(Relaxed);
++    let reuse = std::env::var("HUSTLER_UNPACK_REUSE").is_ok_and(|v| v.trim() == "1");
++    assert_eq!(after - before, if reuse { 2 } else { 4 });
++    s.top(&[(0.0, 1, aa), (8.0, 2, bb)]);
++    let hits = s.hits();
++    for (i, id) in [(0, 1), (4, 2)] {
++        assert_eq!(hits[i].what / 10000, id, "{:?}", hits[i]);
++        assert_eq!(hits[i].all, 2);
++    }
++    assert_eq!(hits[0].corners, hits[4].corners);
++}
+diff --git a/crates/hustler-pc/src/render/submit.rs b/crates/hustler-pc/src/render/submit.rs
+index 508a8143c984fccfa953f4946d52f6a00632bfbc..f68dd8bb42bdd9176e9f19d1bc1799819cc1f8de 100644
+--- a/crates/hustler-pc/src/render/submit.rs
++++ b/crates/hustler-pc/src/render/submit.rs
+@@ -163,6 +163,8 @@ struct Pair {
+ #[derive(Default)]
+ struct Going {
+     group: Vec<Option<ID3D12CommandList>>,
++    /// Preserve the exact interface pointer used for recording across QueryInterface.
++    native_nr: Option<crate::upscaler::native_nr::Pending>,
+     /// What those copy for the processor.
+     back: Vec<Delivery>,
+     /// Of those since the last signal.
+@@ -394,6 +396,9 @@ impl Submission {
+                             };
+                             g.sent.get_or_insert_with(sent).jobs[1] = open.job;
+                             g.ran.push((open.number, open.job, open.marks));
++                            if open.native_nr.is_some() {
++                                g.native_nr = open.native_nr;
++                            }
+                             open.carries.into_iter().for_each(moved::sent);
+                             self.counts.ran[which].fetch_add(1, Relaxed);
+                         }
+@@ -431,8 +436,14 @@ impl Submission {
+         // (If that fails the device is gone, and the next call says it.)
+         self.space.before_draws();
+         let seen = self.space.mapper().before(queue).unwrap_or_default();
++        if let Some(ticket) = &g.native_nr {
++            ticket.before_submit(queue);
++        }
+         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.
+         unsafe { queue.ExecuteCommandLists(&g.group) };
++        if let Some(ticket) = g.native_nr.take() {
++            ticket.submitted(queue);
++        }
+         if !g.back.is_empty() {
+             let mut all = std::mem::take(&mut g.back);
+             all.iter_mut().for_each(|d| d.seen = seen);
+@@ -638,6 +649,7 @@ impl Submission {
+     /// A list of ours that will not run.
+     fn lost(&self, open: Open, how: &AtomicU64) {
+         how.fetch_add(1, Relaxed);
++        drop(open.native_nr);
+         self.give_back(open.number);
+     }
+ 
+@@ -745,6 +757,7 @@ impl Lists for Submission {
+     }
+ 
+     fn waste(&self, open: Open) {
++        drop(open.native_nr);
+         self.give_back(open.number);
+     }
+ 
+@@ -808,6 +821,18 @@ struct Late {
+     come: bool,
+ }
+ 
++enum FenceOp {
++    Write(u64),
++    Wait(u64),
++}
++
++// The title uses increasing timeline values. Keep the driver wait if that
++// invariant ever fails or the device reports removal (UINT64_MAX).
++#[inline]
++fn already_there(completed: u64, wanted: u64, fell: u64) -> bool {
++    completed != u64::MAX && completed >= wanted && fell == 0
++}
++
+ /// The words the engine's queues wait for each other with, by address.
+ struct Signals {
+     device: ID3D12Device,
+@@ -818,6 +843,7 @@ struct Signals {
+     any: AtomicBool,
+     wake: Event,
+     waits: AtomicU64,
++    ready_waits: AtomicU64,
+     writes: AtomicU64,
+     told: AtomicU64,
+     /// Waits for words nobody was seen to write; writes of less than was there; words whose memory was gone.
+@@ -838,6 +864,7 @@ impl Signals {
+             any: AtomicBool::new(false),
+             wake,
+             waits: AtomicU64::new(0),
++            ready_waits: AtomicU64::new(0),
+             writes: AtomicU64::new(0),
+             told: AtomicU64::new(0),
+             strange: AtomicU64::new(0),
+@@ -846,8 +873,8 @@ impl Signals {
+         })
+     }
+ 
+-    /// The word's fence, for one who writes `value` or waits (`None`); and whether anybody was seen to write it (now, or before).
+-    fn fence(&self, address: u64, value: Option<u64>) -> Option<(ID3D12Fence, bool)> {
++    /// Record the requested value under the same lock as the lookup.
++    fn fence(&self, address: u64, op: FenceOp) -> Option<(ID3D12Fence, bool)> {
+         let mut all = lock(&self.all);
+         let s = match all.entry(address) {
+             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+@@ -857,22 +884,27 @@ impl Signals {
+                 e.insert(Signal { fence, followed: false, last: 0, asked: 0, came: None })
+             }
+         };
+-        if let Some(value) = value {
+-            if value < s.last {
+-                self.fell.fetch_add(1, Relaxed);
+-            }
+-            s.last = value;
+-            if !std::mem::replace(&mut s.followed, true) {
+-                // From now on it is signalled as it is written: nothing may set it to what the memory said some time ago.
+-                lock(&self.late).retain(|l| l.by_card || l.address != address);
++        let value = match op {
++            FenceOp::Wait(value) => {
++                s.asked = value;
++                return Some((s.fence.clone(), s.followed));
+             }
++            FenceOp::Write(value) => value,
++        };
++        if value < s.last {
++            self.fell.fetch_add(1, Relaxed);
++        }
++        s.last = value;
++        if !std::mem::replace(&mut s.followed, true) {
++            // From now on it is signalled as it is written: nothing may set it to what the memory said some time ago.
++            lock(&self.late).retain(|l| l.by_card || l.address != address);
+         }
+         Some((s.fence.clone(), s.followed))
+     }
+ 
+     fn write(&self, queue: &ID3D12CommandQueue, address: u64, value: u64) {
+         self.writes.fetch_add(1, Relaxed);
+-        let Some((fence, _)) = self.fence(address, Some(value)) else { return };
++        let Some((fence, _)) = self.fence(address, FenceOp::Write(value)) else { return };
+         // SAFETY: a fence that lives as long as `self`.
+         let _ = unsafe { queue.Signal(&fence, value) };
+         self.is_late(Late { address, value, fence, by_card: true, come: false });
+@@ -880,17 +912,27 @@ impl Signals {
+ 
+     fn wait(&self, queue: &ID3D12CommandQueue, address: u64, value: u64) {
+         self.waits.fetch_add(1, Relaxed);
+-        let Some((fence, followed)) = self.fence(address, None) else { return };
+-        if let Some(s) = lock(&self.all).get_mut(&address) {
+-            s.asked = value;
++        let Some((fence, followed)) = self.fence(address, FenceOp::Wait(value)) else { return };
++        // The preceding batch has already been flushed. Query once before submitting
++        // the wait, keeping every unresolved dependency on the GPU queue.
++        // SAFETY: the fence lives as long as the submission state.
++        let completed = unsafe { fence.GetCompletedValue() };
++        if already_there(completed, value, self.fell.load(Relaxed)) {
++            self.ready_waits.fetch_add(1, Relaxed);
++            return;
+         }
+-        // SAFETY: as above, and a plain query.
+-        let there = unsafe {
+-            let _ = queue.Wait(&fence, value);
+-            fence.GetCompletedValue() >= value
+-        };
++        // SAFETY: a live fence and the original queue and timeline value.
++        let _ = unsafe { queue.Wait(&fence, value) };
++        let there = completed >= value;
+         // (One that was set once and for all is waited for again and again.)
+         if !followed && !there {
++            // A writer can register while the queue call is in flight. Serialize
++            // with the writer's late-list cleanup so a stale CPU signal cannot
++            // be added after the fence has switched to its real timeline.
++            let all = lock(&self.all);
++            if all.get(&address).is_some_and(|s| s.followed) {
++                return;
++            }
+             self.strange.fetch_add(1, Relaxed);
+             self.is_late(Late { address, value, fence, by_card: false, come: false });
+         }
+@@ -914,7 +956,7 @@ impl Signals {
+ 
+     fn told(&self, address: u64, value: u64) {
+         self.told.fetch_add(1, Relaxed);
+-        let Some((fence, _)) = self.fence(address, Some(value)) else { return };
++        let Some((fence, _)) = self.fence(address, FenceOp::Write(value)) else { return };
+         self.saw(&[(address, value)]);
+         // (If it fails the device is gone, and the next call says it.)
+         let _ = self.mapper.tell_and(Some((&fence, value)));
+@@ -1000,7 +1042,7 @@ impl Signals {
+         let n = |v: &AtomicU64| v.load(Relaxed);
+         format!(
+             "{} words between the queues: {} waits, {} writes of the card's, {} of the processor's; {} waits for one nobody was seen to write, {} \
+-             writes of less than was there, {} words whose memory was gone",
++             writes of less than was there, {} words whose memory was gone, {} waits already complete",
+             lock(&self.all).len(),
+             n(&self.waits),
+             n(&self.writes),
+@@ -1008,6 +1050,7 @@ impl Signals {
+             n(&self.strange),
+             n(&self.fell),
+             n(&self.gone),
++            n(&self.ready_waits),
+         )
+     }
+ }
+diff --git a/crates/hustler-pc/src/render/submit_tests.rs b/crates/hustler-pc/src/render/submit_tests.rs
+index 53919d4e4497a97c26dd1e235a847fbdeb4ae1d3..e9b3ace3866164e70d4d3285758e2e562a4e3455 100644
+--- a/crates/hustler-pc/src/render/submit_tests.rs
++++ b/crates/hustler-pc/src/render/submit_tests.rs
+@@ -143,6 +143,16 @@ fn queues_wait_for_each_others_words_whichever_comes_first() {
+     b.quiet();
+ }
+ 
++#[test]
++fn elide_only_complete_monotonic_waits_on_a_live_device() {
++    assert!(!already_there(4, 5, 0));
++    assert!(already_there(5, 5, 0));
++    assert!(already_there(6, 5, 0));
++    assert!(!already_there(6, 5, 1));
++    assert!(!already_there(u64::MAX, 5, 0));
++    assert!(!already_there(u64::MAX, u64::MAX, 0));
++}
++
+ #[test]
+ fn a_queue_waits_for_what_the_processor_writes() {
+     for which in [0, 3] {
+@@ -177,10 +187,13 @@ fn for_the_processor(which: usize) {
+     words[1].store(4, Release);
+     b.until("the word was looked at", || done.now() == 3);
+     assert_eq!(b.has(2), [5, 5]);
++    assert_eq!(b.s.signals.ready_waits.load(Relaxed), 0, "pending CPU signals must stay queued");
+     // One that was reached long ago holds nobody up.
+     b.s.go(which, vec![Order::Wait { address: at[1], value: 4 }, b.copy(which != 0, 0, 1)]);
+     b.s.signal(which, &done, 4);
+     b.until("a word that was there", || done.now() == 4);
++    assert_eq!(b.s.signals.ready_waits.load(Relaxed), 1);
++    assert_eq!(lock(&b.s.signals.all)[&at[1]].asked, 4);
+     b.quiet();
+ }
+ 
+diff --git a/crates/hustler-pc/src/render/testgpu.rs b/crates/hustler-pc/src/render/testgpu.rs
+index ac5c2cb397dd6f4c2918cacde26bfc0f2cc10f9f..aa1a274cfc25609f401db4daac018fdf397475d2 100644
+--- a/crates/hustler-pc/src/render/testgpu.rs
++++ b/crates/hustler-pc/src/render/testgpu.rs
+@@ -79,10 +79,21 @@ impl Gpu {
+     }
+ 
+     fn execute_on(&self, queue: &ID3D12CommandQueue, l: &ID3D12GraphicsCommandList7) {
++        self.execute_with_nr(queue, l, None);
++    }
++
++    pub(crate) fn execute_with_nr(&self, queue: &ID3D12CommandQueue, l: &ID3D12GraphicsCommandList7, ticket: Option<crate::upscaler::native_nr::Pending>) {
+         // SAFETY: the caller's list; nothing goes before it has run.
+         super::mapper::tests::before(&self.device, queue);
++        if let Some(pending) = &ticket {
++            pending.before_submit(queue);
++        }
++        // SAFETY: the closed list and its allocator stay live until the fence below signals.
+         unsafe {
+             queue.ExecuteCommandLists(&[Some(l.cast().expect("a list"))]);
++            if let Some(pending) = ticket {
++                pending.submitted(queue);
++            }
+             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+             queue.Signal(&fence, 1).expect("signal");
+             fence.SetEventOnCompletion(1, Default::default()).expect("wait");
+diff --git a/crates/hustler-pc/src/render/upscale_tests.rs b/crates/hustler-pc/src/render/upscale_tests.rs
+index b56691395f3d4cc7a45f35fb55257389b241857d..2adf8e10c52a7c969e0d653d00b6751626a58067 100644
+--- a/crates/hustler-pc/src/render/upscale_tests.rs
++++ b/crates/hustler-pc/src/render/upscale_tests.rs
+@@ -139,11 +139,17 @@ impl Seen {
+ 
+ /// What is made of `pictures` pictures.
+ fn made_of(d: &mut Desk, dlss: &mut Trial, sizes: [[u32; 2]; 2], pictures: u32, how: How, upscaler: u64) -> Seen {
++    made_of_layout(d, dlss, sizes, pictures, how, upscaler, false, None)
++}
++
++/// Match the live game's D32+stencil depth allocation and automatic exposure for the NR trial.
++#[expect(clippy::too_many_arguments, reason = "the picture sequence and its optional timing scope")]
++fn made_of_layout(d: &mut Desk, dlss: &mut Trial, sizes: [[u32; 2]; 2], pictures: u32, how: How, upscaler: u64, live: bool, mut bench: Option<&mut RrBench>) -> Seen {
+     let How { said, noise, rays, .. } = how;
+     let [drawn, output] = sizes;
+     let first = 0xb000 + 0x1000 * upscaler as usize;
+     let shape = |[w, h]: [u32; 2], format, flags| [3, 0, 0, 0, w, 0, h, 1 | 1 << 16, format, 1, 0, 0, flags, 0u32];
+-    let these = [shape(drawn, FULL, TARGET), shape(drawn, 40, DEPTH), shape(drawn, 34, TARGET), shape([1, 1], 41, TARGET), shape(output, FULL, UNORDERED)];
++    let these = [shape(drawn, FULL, TARGET), shape(drawn, if live { 20 } else { 40 }, DEPTH), shape(drawn, 34, TARGET), shape([1, 1], 41, TARGET), shape(output, FULL, UNORDERED)];
+     let mut t: Vec<Arc<Tex>> = these.iter().enumerate().map(|(n, s)| d.r.textures.of(first + 0x100 * n, s).expect("a texture")).collect();
+     // The surfaces: a grey wall across the view that is rather rough.
+     let formats = [29, 28, 28, 28, 34, 28];
+@@ -202,7 +208,7 @@ fn made_of(d: &mut Desk, dlss: &mut Trial, sizes: [[u32; 2]; 2], pictures: u32,
+         let shown = rays.then(|| r.surfaces.shown(&r, drawn).expect("the surfaces"));
+         // SAFETY: the context's thread; textures and buffers that stay until the list has run, which `AtOnce` waits for.
+         let done = unsafe {
+-            rec.aside(&t, |list| {
++            rec.aside_as(crate::render::clock::UPSCALER, "trial upscale", t.iter(), |list, stages| {
+                 if n == 0 {
+                     fill(d, list, &t[1], [0.5; 4]);
+                     fill(d, list, &t[2], [0.0; 4]);
+@@ -216,15 +222,33 @@ fn made_of(d: &mut Desk, dlss: &mut Trial, sizes: [[u32; 2]; 2], pictures: u32,
+                 }
+                 let all = D3D12_GLOBAL_BARRIER { SyncBefore: D3D12_BARRIER_SYNC_ALL, SyncAfter: D3D12_BARRIER_SYNC_ALL, AccessBefore: D3D12_BARRIER_ACCESS_COMMON, AccessAfter: D3D12_BARRIER_ACCESS_COMMON };
+                 list.Barrier(&[D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &all } }]);
+-                layouts::written(list, [&t[4]], || made = dlss.picture(list, std::array::from_fn(|n| (n < 4).then(|| &*t[n])), &t[4], sizes, jitter.map(|j| j * said), shown.as_ref().map(|s| (s, &view)), upscaler));
++                let read = std::array::from_fn(|i| (i < 3 || (i == 3 && !live)).then(|| &*t[i]));
++                layouts::written(list, [&t[4]], || {
++                    let start = bench.as_deref().map(|b| {
++                        list.EndQuery(&b.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
++                        std::time::Instant::now()
++                    });
++                    made = dlss.picture(list, read, &t[4], sizes, jitter.map(|j| j * said), shown.as_ref().map(|s| (s, &view)), upscaler, stages);
++                    if let (Some(b), Some(start)) = (bench.as_deref_mut(), start) {
++                        let cpu_ms = start.elapsed().as_secs_f64() * 1000.0;
++                        list.EndQuery(&b.heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
++                        list.ResolveQueryData(&b.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &b.times, u64::from(n) * 16);
++                        b.cpu_ms.push(cpu_ms);
++                    }
++                });
+                 if n + 1 == pictures {
+                     // (NVIDIA's leaves the list as it likes; a copy asks for nothing of it.)
+                     rows(&back, output, (FULL, 8), |to| list.CopyTextureRegion(to, 0, 0, 0, &all_of(&t[4]), None));
+                 }
++                None
+             })
+         };
+         assert!(done);
+         assert_eq!(made, Ok(Made { went_on: n > 0, by_rays: rays }), "picture {n}");
++        if let Some(b) = bench.as_deref() {
++            // SAFETY: the helper owns its hidden swap chain on this thread. AtOnce has completed the list.
++            unsafe { (b.present)() };
++        }
+     }
+     d.rec = rec;
+     let ([w, h], line) = (output.map(|n| n as usize), pitch(output[0], 8) / 8);
+@@ -234,13 +258,169 @@ fn made_of(d: &mut Desk, dlss: &mut Trial, sizes: [[u32; 2]; 2], pictures: u32,
+         back.Map(0, None, Some(&mut p)).unwrap();
+         std::slice::from_raw_parts(p.cast::<[u16; 4]>(), line * h)
+     };
+-    Seen { size: [w, h], pixels: made.chunks_exact(line).flat_map(|line| line[..w].iter().map(|p| whole(p[1]))).collect() }
++    let rgb = made.chunks_exact(line).flat_map(|line| line[..w].iter());
++    if live {
++        // Check the actual FP16 exponent before the lightweight test decoder can hide an infinity or NaN.
++        assert!(rgb.clone().all(|p| p[..3].iter().all(|v| v & 0x7c00 != 0x7c00)), "non-finite RGB in the final readback");
++    }
++    let pixels = rgb.map(|p| whole(p[1])).collect();
++    // SAFETY: the readback is finished and no mapped slice is used after this point.
++    unsafe { back.Unmap(0, None) };
++    Seen { size: [w, h], pixels }
+ }
+ 
+ fn off_by(d: &mut Desk, dlss: &mut Trial, sizes: [[u32; 2]; 2], pictures: u32, how: How, upscaler: u64) -> f32 {
+     made_of(d, dlss, sizes, pictures, how, upscaler).off_by(&how)
+ }
+ 
++/// Run alone in a fresh process. This exercises the real RR output UAV, native DLL, list ticket,
++/// queue callbacks and readback. It does not exercise presentation or establish visual quality.
++#[test]
++#[ignore = "requires RTX, Ray Reconstruction and the adjacent native_nr.dll with its supported model"]
++fn native_nr_after_real_rr_changes_finite_pixels() {
++    use crate::upscaler::native_nr;
++    const SIZES: [[u32; 2]; 2] = [[1280, 720], [1920, 1080]];
++    const FRAMES: u32 = 5;
++    let how = How { pattern: Some(24.0), painted: true, rays: true, ..PATTERN };
++    let mut d = Desk::new("native-rr", &[], &[]).expect("a card");
++    let mut dlss = Trial::begin(Who::Dlss, &d.gpu.device).expect("DLSS");
++    dlss.reconstructs().expect("Ray Reconstruction");
++    crate::settings::test_direct_nr(0);
++    let start = native_nr::test_counts();
++    let off = made_of_layout(&mut d, &mut dlss, SIZES, FRAMES, how, 1, true, None);
++    assert_eq!(native_nr::test_counts(), start, "NR must stay idle with the option off");
++    crate::settings::test_direct_nr(58);
++    // The different upscaler IDs reset RR history. Each arm sees the exact same scene and jitter sequence.
++    let on = made_of_layout(&mut d, &mut dlss, SIZES, FRAMES, how, 2, true, None);
++    crate::settings::test_direct_nr(0);
++    let end = native_nr::test_counts();
++    native_nr::shutdown();
++    dlss.end();
++    d.quiet();
++    crate::render::want_surfaces(false);
++    assert_eq!(off.size, [1920, 1080]);
++    assert_eq!(on.size, off.size);
++    let counts: [u64; 3] = std::array::from_fn(|i| end[i] - start[i]);
++    let mut changed = 0;
++    let mut total = 0.0f64;
++    for (&a, &b) in off.pixels.iter().zip(&on.pixels) {
++        let difference = (a - b).abs();
++        total += f64::from(difference);
++        changed += usize::from(difference > 0.001);
++    }
++    let n = off.pixels.len();
++    let mean = |s: &Seen| s.pixels.iter().map(|&x| f64::from(x)).sum::<f64>() / n as f64;
++    println!("1280x720 -> 1920x1080, {FRAMES} per arm, NR 58%, [recorded, submitted, skipped] = {counts:?}");
++    println!("finite RGB, green mean {:.6} -> {:.6}, changed >0.001: {changed}/{n}, mean absolute difference {:.6}", mean(&off), mean(&on), total / n as f64);
++    assert_eq!(counts, [u64::from(FRAMES), u64::from(FRAMES), 0], "NR must run and submit on every enabled frame");
++    assert!((0.01..5.0).contains(&mean(&off)) && (0.01..5.0).contains(&mean(&on)), "unexpected luminance on the synthetic pattern");
++    assert!(changed > n / 100, "less than 1% of the readback changed appreciably");
++}
++
++/// Only the opt-in benchmark uses the swap-chain helper. AtOnce waits for each list, so two
++/// timestamp slots suffice. Every frame resolves to a separate pair in the readback buffer.
++struct RrBench {
++    heap: ID3D12QueryHeap,
++    times: ID3D12Resource,
++    cpu_ms: Vec<f64>,
++    present: unsafe extern "C" fn(),
++    end: unsafe extern "C" fn(),
++}
++
++impl Drop for RrBench {
++    fn drop(&mut self) {
++        // SAFETY: successful sn_begin on this thread, with the device and queue still held by Desk.
++        unsafe { (self.end)() };
++    }
++}
++
++/// One arm per fresh process, using the same synthetic input and a hidden swap chain in every arm.
++/// The scope is the CPU recording and GPU work of picture(), including RR and any attached pass.
++/// Upload, readback, fence waits and presentation are outside the measured interval.
++#[test]
++#[ignore = "set SUN_NR_BENCH=rr, direct or uplift in an isolated test directory with sn_bench.dll"]
++fn offscreen_rr_benchmark() {
++    use crate::upscaler::native_nr;
++    use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
++    use windows::core::{HSTRING, Interface, s};
++    type Begin = unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> i32;
++    type Event = unsafe extern "C" fn();
++    const WARM: usize = 6;
++    const SAMPLES: usize = 18;
++    const N: usize = WARM + SAMPLES;
++    let arm = std::env::var("SUN_NR_BENCH").expect("explicit benchmark arm");
++    assert!(matches!(arm.as_str(), "rr" | "direct" | "uplift"));
++    let folder = std::env::current_exe().unwrap().parent().unwrap().to_owned();
++    let module = folder.join("sn_bench.dll");
++    assert!(module.is_absolute());
++    let mut d = Desk::new("rr-bench", &[], &[]).expect("a card");
++    let gpu = d.gpu.clone();
++    let mut heap: Option<ID3D12QueryHeap> = None;
++    // SAFETY: two timestamps on the Desk graphics queue. Both stay alive throughout the trial.
++    let hz = unsafe {
++        gpu.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut heap).unwrap();
++        gpu.queue.GetTimestampFrequency().unwrap()
++    };
++    assert_ne!(hz, 0);
++    let times = committed(&gpu.device, D3D12_HEAP_TYPE_READBACK, (N * 16) as u64, D3D12_RESOURCE_FLAG_NONE);
++    // SAFETY: the isolated helper's three C exports. Keep the module loaded for the process lifetime.
++    let (present, end) = unsafe {
++        let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
++        let dll = LoadLibraryExW(&HSTRING::from(module.as_path()), None, flags).expect("adjacent sn_bench.dll");
++        let begin = std::mem::transmute::<usize, Begin>(GetProcAddress(dll, s!("sn_begin")).expect("sn_begin") as usize);
++        let present = std::mem::transmute::<usize, Event>(GetProcAddress(dll, s!("sn_present")).expect("sn_present") as usize);
++        let end = std::mem::transmute::<usize, Event>(GetProcAddress(dll, s!("sn_end")).expect("sn_end") as usize);
++        assert_eq!(begin(gpu.device.as_raw(), gpu.queue.as_raw()), 1, "hidden swap chain initialization");
++        (present, end)
++    };
++    let mut bench = RrBench { heap: heap.unwrap(), times, cpu_ms: Vec::with_capacity(N), present, end };
++    let mut dlss = Trial::begin(Who::Dlss, &gpu.device).expect("DLSS");
++    dlss.reconstructs().expect("Ray Reconstruction");
++    let direct = arm == "direct";
++    crate::settings::test_direct_nr(if direct { 58 } else { 0 });
++    let start = native_nr::test_counts();
++    let how = How { pattern: Some(24.0), painted: true, rays: true, ..PATTERN };
++    let output = made_of_layout(&mut d, &mut dlss, [[1280, 720], [1920, 1080]], N as u32, how, 1, true, Some(&mut bench));
++    crate::settings::test_direct_nr(0);
++    let finish = native_nr::test_counts();
++    let counts: [u64; 3] = std::array::from_fn(|i| finish[i] - start[i]);
++    native_nr::shutdown();
++    dlss.end();
++    assert_eq!(bench.cpu_ms.len(), N);
++    // SAFETY: AtOnce waited for every frame. Read the N resolved timestamp pairs before unmapping.
++    let stamps = unsafe {
++        let mut p = std::ptr::null_mut();
++        bench.times.Map(0, None, Some(&mut p)).unwrap();
++        let values = p.cast::<[[u64; 2]; N]>().read();
++        bench.times.Unmap(0, None);
++        values
++    };
++    let mut csv = String::from("frame,phase,cpu_ms,gpu_ms\n");
++    let mut gpu_ms = Vec::with_capacity(N);
++    for (i, [begin, end]) in stamps.into_iter().enumerate() {
++        assert!(end > begin, "invalid timestamp pair at frame {i}");
++        let phase = if i < WARM { "warmup" } else { "sample" };
++        let ms = (end - begin) as f64 * 1000.0 / hz as f64;
++        gpu_ms.push(ms);
++        csv.push_str(&format!("{},{phase},{:.6},{ms:.6}\n", i + 1, bench.cpu_ms[i]));
++    }
++    let median = |v: &[f64]| {
++        let mut sample = v[WARM..].to_vec();
++        sample.sort_by(f64::total_cmp);
++        (sample[SAMPLES / 2 - 1] + sample[SAMPLES / 2]) * 0.5
++    };
++    println!("arm={arm} 1280x720 -> 1920x1080, [recorded, submitted, skipped]={counts:?}, frequency={hz}");
++    println!("{csv}median of {SAMPLES}: CPU {:.6} ms, GPU {:.6} ms", median(&bench.cpu_ms), median(&gpu_ms));
++    drop(bench);
++    d.quiet();
++    crate::render::want_surfaces(false);
++    assert_eq!(counts, if direct { [N as u64, N as u64, 0] } else { [0, 0, 0] }, "unexpected native NR activity");
++    assert_eq!(output.pixels.len(), 1920 * 1080);
++    let green: Vec<u8> = output.pixels.iter().flat_map(|v| v.to_le_bytes()).collect();
++    std::fs::write(folder.join(format!("bench-{arm}-green.f32")), green).unwrap();
++    std::fs::write(folder.join(format!("bench-{arm}.csv")), csv).unwrap();
++}
++
+ /// What the tests below say of a picture is so.
+ #[test]
+ fn a_pattern_that_was_moved_is_seen_to_be() {
+@@ -738,7 +918,7 @@ fn what_they_take_of_the_card() {
+                 let mut made = Err("nothing was recorded".to_owned());
+                 // SAFETY: an open list; the textures are at home and stay until it has run.
+                 layouts::written(list, [&t[4]], || {
+-                    made = unsafe { dlss.picture(list, std::array::from_fn(|n| (n < 4).then(|| &*t[n])), &t[4], [drawn, WINDOW], [0.0; 2], None, upscaler) }
++                    made = unsafe { dlss.picture(list, std::array::from_fn(|n| (n < 4).then(|| &*t[n])), &t[4], [drawn, WINDOW], [0.0; 2], None, upscaler, &mut Default::default()) }
+                 });
+                 made.expect("a picture");
+             });
+diff --git a/crates/hustler-pc/src/settings/before.rs b/crates/hustler-pc/src/settings/before.rs
+index 4e90bdc5137bfef81c73b5678176fc7cbb5f6540..9c2ab1703c8fed95e03147a0a279500bfa0b12cd 100644
+--- a/crates/hustler-pc/src/settings/before.rs
++++ b/crates/hustler-pc/src/settings/before.rs
+@@ -77,9 +77,11 @@ mod tests {
+     use super::*;
+     use larp_game::settings::SETTINGS;
+ 
++    #[cfg(has_settings_table)]
+     const TABLE: &str = include_str!("../../../../docs/dev/settings-from-prior-base.md");
+ 
+     /// The rows of the table: the option, and what becomes of it.
++    #[cfg(has_settings_table)]
+     fn rows() -> Vec<(&'static str, &'static str)> {
+         let row = |line: &'static str| {
+             let mut cells = line.strip_prefix("| `")?.split(" | ");
+@@ -98,6 +100,7 @@ mod tests {
+     }
+ 
+     #[test]
++    #[cfg(has_settings_table)]
+     fn the_table_says_the_same() {
+         let rows = rows();
+         let of = |key: &str| rows.iter().find(|(k, _)| *k == key).unwrap_or_else(|| panic!("{key} is not in the table")).1;
+diff --git a/crates/hustler-pc/src/settings/mod.rs b/crates/hustler-pc/src/settings/mod.rs
+index ecc50fa3ea51a70513d7c8a4a0add768a42b0f9a..27b0a9c85665d1cf61cdf7334fc437bded30a0a9 100644
+--- a/crates/hustler-pc/src/settings/mod.rs
++++ b/crates/hustler-pc/src/settings/mod.rs
+@@ -326,6 +326,28 @@ fn counts(def: &Setting, hdr_is_live: bool) -> When {
+     if hdr_is_live && def.target == Target::Hdr { When::Now } else { def.when }
+ }
+ 
++// Read on the existing upscaler command list. Off has no FFI calls or file probes.
++static DIRECT_NR: AtomicBool = AtomicBool::new(false);
++static DIRECT_NR_PERCENT: AtomicUsize = AtomicUsize::new(58);
++
++fn nr_percent(value: Option<f64>) -> usize {
++    match value.map(|v| (v * 100.0).round() as usize) {
++        Some(n @ (50 | 58 | 75 | 100)) => n,
++        _ => 58,
++    }
++}
++
++pub(crate) fn direct_nr_scale() -> u32 {
++    if DIRECT_NR.load(Acquire) { DIRECT_NR_PERCENT.load(Relaxed) as u32 } else { 0 }
++}
++
++/// A GPU test runs in its own process, without reading or persisting the player's profile.
++#[cfg(test)]
++pub(crate) fn test_direct_nr(scale: u32) {
++    DIRECT_NR_PERCENT.store(scale as usize, Relaxed);
++    DIRECT_NR.store(scale != 0, Release);
++}
++
+ /// Tells who has to know of an option that is not only a field of the engine's settings.
+ fn tell(o: &Opt) {
+     let value = o.value();
+@@ -380,6 +402,13 @@ fn tell(o: &Opt) {
+         Target::Upscaler => engine::upscaler::wants(upscaler(value)),
+         Target::UpscalerScale => engine::upscaler::wants_part(value.map(|v| v as f32)),
+         Target::RayReconstruction => crate::upscaler::wants_rays(value == Some(1.0)),
++        Target::NeuralRenderingScale => DIRECT_NR_PERCENT.store(nr_percent(value), Relaxed),
++        Target::NeuralRendering => {
++            if value == Some(1.0) {
++                crate::upscaler::native_nr::preflight();
++            }
++            DIRECT_NR.store(value == Some(1.0), Release);
++        }
+         Target::Sharpening => crate::upscaler::wants_sharp(value.unwrap_or(0.0) as f32),
+         Target::Sharpener => crate::upscaler::wants_adaptive(value == Some(1.0)),
+         Target::FrameGeneration => crate::upscaler::wants_frames(value.map_or(0, |v| v as u32)),
+@@ -584,7 +613,7 @@ pub(crate) fn named_shown(keys: &[&str]) -> Vec<Option<(Shown, bool)>> {
+ /// This program has nothing for it to change (yet).
+ fn idle(of: &Setting) -> bool {
+     use Target::*;
+-    let later = [FrameWarp, NeuralRendering, NeuralRenderingScale];
++    let later = [FrameWarp];
+     // (The engine makes all its pictures anew for `scaling_mode`, in the sizes they had: its own upscaler has the say, see `crate::scale`.)
+     later.contains(&of.target) || ["sync_interval", "scaling_mode"].contains(&of.key) || has_truekeys(of)
+ }
+@@ -665,6 +694,17 @@ fn can_be_had(key: &str, pick: Option<usize>) -> Result<(), String> {
+             who => crate::upscaler::prepare(who),
+         },
+         Target::RayReconstruction if value == 1.0 => crate::upscaler::prepare_rays(),
++        Target::NeuralRendering if value == 1.0 => {
++            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
++            let dir = exe.parent().ok_or("No game folder")?;
++            if dir.join("dxgi.dll").exists() || dir.join("gitc-uplift.addon64").exists() {
++                return Err("Use the direct profile without the ReShade add-on.".into());
++            }
++            if !dir.join("native_nr.dll").is_file() || !dir.join("GITC-Uplift/nvngx_dlssnr.dll").is_file() {
++                return Err("Direct neural renderer or FP16 model missing.".into());
++            }
++            Ok(())
++        }
+         Target::FrameGeneration if value > 0.0 => crate::upscaler::prepare_frames(value as u32),
+         Target::Reflex if value > 0.0 => reflex::can(),
+         Target::FrameGenerator => crate::upscaler::prepare_frames_by(value as u32),
+@@ -1212,9 +1252,16 @@ mod tests {
+     fn the_log_names_what_cannot_be_done_yet() {
+         let text = "reflex = on\nneural_rendering = off\nhdr = on\nhdr_paper_white = 200\ndepth_of_field = off\nvignette = on\naim_vignette = off\nframe_generation = 2x\nframe_generator = dlss\nray_reconstruction = off\nframe_rate = 60\npanel_scale = 100%\n";
+         let missing: Vec<_> = opts(text).iter().filter(|o| o.value().is_some() && idle(o.def)).map(|o| o.def.key).collect();
+-        let mut want = vec!["neural_rendering"];
+-        want.sort_by_key(|k| SETTINGS.iter().position(|s| s.key == *k));
+-        assert_eq!(missing, want);
++        assert!(missing.is_empty(), "{missing:?}");
++        assert_eq!(nr_percent(None), 58);
++        assert_eq!(nr_percent(Some(0.58)), 58);
++        assert_eq!(nr_percent(Some(0.0)), 58);
++        for percent in [50usize, 58, 75, 100] {
++            let name = format!("{percent}%");
++            let pick = named("neural_rendering_scale", &name).unwrap().unwrap();
++            let setting = setting("neural_rendering_scale");
++            assert_eq!(nr_percent(Some(setting.choices[pick].value)), percent);
++        }
+     }
+ 
+     #[test]
+@@ -1407,7 +1454,8 @@ mod tests {
+     #[test]
+     fn a_menu_has_only_what_does_something() {
+         let hidden: Vec<_> = SETTINGS.iter().filter(|d| idle(d)).map(|d| d.key).collect();
+-        let nothing = ["frame_warp", "neural_rendering", "sync_interval"];
++        let nothing = ["frame_warp", "sync_interval"];
++        assert!(!hidden.contains(&"neural_rendering") && !hidden.contains(&"neural_rendering_scale"));
+         assert!(nothing.iter().all(|key| hidden.contains(key)), "{hidden:?}");
+         // (Said of a row what is so in this run: HDR waits for the next start, unless it was asked for that it does not.)
+         let of = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap();
+diff --git a/crates/hustler-pc/src/start.rs b/crates/hustler-pc/src/start.rs
+index 1f8dda446fd9e1df6eb7dd443e9e42dc86e05874..e880e58df606639c1387ca64646260cc2d75cfbe 100644
+--- a/crates/hustler-pc/src/start.rs
++++ b/crates/hustler-pc/src/start.rs
+@@ -135,6 +135,28 @@ fn game(at: &Folders) -> Result<Game, String> {
+     })
+ }
+ 
++/// D3D12GPUUploadHeapsOnUnsupportedOS from Microsoft's d3d12.h. This is a process-wide
++/// request only. The selected device must still advertise OPTIONS16 and map a real heap.
++///
++/// # Safety
++/// Call only at process startup, before a plugin or the renderer can create a D3D12 device.
++pub(crate) unsafe fn request_gpu_upload() {
++    use windows::Win32::Graphics::Direct3D12::D3D12EnableExperimentalFeatures;
++    use windows::core::GUID;
++    const FEATURE: GUID = GUID::from_u128(0x45dc51f3_767f_4588_b206_0baa2b16fbae);
++    static ONCE: std::sync::Once = std::sync::Once::new();
++    ONCE.call_once(|| {
++        if std::env::var("LARP_PC_RESIZABLE_BAR").as_deref() != Ok("1") || std::env::var("LARP_GPU_UPLOAD_EXPERIMENTAL").as_deref() != Ok("1") {
++            return;
++        }
++        // SAFETY: the caller supplies the ordering. One feature, with no configuration.
++        match unsafe { D3D12EnableExperimentalFeatures(1, &FEATURE, None, None) } {
++            Ok(()) => tracing::info!("PC renderer: D3D12GPUUploadHeapsOnUnsupportedOS request accepted, checking the device separately"),
++            Err(why) => tracing::warn!(%why, "PC renderer: GPU upload experiment unavailable, keeping native device checks"),
++        }
++    });
++}
++
+ /// Where the game begins; nothing: this process is not for playing.
+ fn set_up() -> Result<Option<usize>, String> {
+     system::after_the_one_before();
+@@ -161,6 +183,8 @@ fn set_up() -> Result<Option<usize>, String> {
+         tracing::warn!("the game runs already, with what is in {}: it is in front now", at.data.display());
+         return Ok(None);
+     }
++    // SAFETY: compile-only processes have returned. No plugin has loaded or device been created.
++    unsafe { request_gpu_upload() };
+     // (Others' changes go into the program as it is, before ours. They look for the game by the size it had.)
+     mods::load_mods(|| {
+         if let Err(why) = system::program::original_size() {
+diff --git a/crates/hustler-pc/src/system/ending.rs b/crates/hustler-pc/src/system/ending.rs
+index ec6f77d7cb17bfcceeb4d2c07bf7375fe272c199..cea640562bd7fdbc0c0012190969b683b9cace46 100644
+--- a/crates/hustler-pc/src/system/ending.rs
++++ b/crates/hustler-pc/src/system/ending.rs
+@@ -133,6 +133,8 @@ fn end_then(why: &str, then: impl FnOnce() + Send + 'static) {
+             tracing::info!("the engine did not put itself aside in time");
+         }
+         last_things();
++        // Only on a normal exit. A crash may hold the queue lock indefinitely.
++        crate::upscaler::native_nr::shutdown();
+         then();
+         gone(0);
+     };
+diff --git a/crates/hustler-pc/src/system/store.rs b/crates/hustler-pc/src/system/store.rs
+index c3e65163bb21aaf2a398336723af12f299f4cb57..ccc2983745bc7bc431ac21981ad1c2b0894a8a9c 100644
+--- a/crates/hustler-pc/src/system/store.rs
++++ b/crates/hustler-pc/src/system/store.rs
+@@ -98,12 +98,44 @@ impl Place {
+         (crc32(0, &entry[..ENTRY - 4]) == word(ENTRY - 4)).then_some((Key(entry[..KEY].try_into().ok()?), place))
+     }
+ 
++    /// Compare the file's own header in place, including the original spelling of the path.
++    fn matches(&self, key: &Key, name: &str, record: &[u8]) -> bool {
++        record.len() == self.all()
++            && self.name as usize == name.len()
++            && record[..4] == MARK.to_le_bytes()
++            && record[4..8] == self.name.to_le_bytes()
++            && record[8..HEAD] == key.0
++            && record[HEAD..HEAD + name.len()] == *name.as_bytes()
++    }
++
++    #[cfg(test)]
+     fn head(&self, key: &Key, name: &str) -> Vec<u8> {
+         [&MARK.to_le_bytes(), &self.name.to_le_bytes(), &key.0[..], name.as_bytes()].concat()
+     }
+ }
+ 
+-/// One to be written.
++/// The unpacking thread must give up its output. Copy it once into the final on-disk layout.
++/// Checksumming and all file operations stay on the writer thread.
++struct Pending {
++    key: Key,
++    name: u32,
++    record: Vec<u8>,
++}
++
++impl Pending {
++    fn pack(key: Key, name: &str, bytes: &[u8]) -> Self {
++        let len = name.len() as u32;
++        let record = [&MARK.to_le_bytes()[..], &len.to_le_bytes(), &key.0, name.as_bytes(), bytes].concat();
++        Self { key, name: len, record }
++    }
++
++    fn payload(&self) -> &[u8] {
++        &self.record[HEAD + self.name as usize..]
++    }
++}
++
++/// The original unpacked input used by the format and recovery tests.
++#[cfg(test)]
+ struct New {
+     key: Key,
+     name: Box<str>,
+@@ -120,7 +152,7 @@ struct Files {
+ /// Those that wait, and how many bytes they have.
+ #[derive(Default)]
+ struct Queue {
+-    new: VecDeque<New>,
++    new: VecDeque<Pending>,
+     bytes: usize,
+ }
+ 
+@@ -131,6 +163,8 @@ pub(super) struct Store {
+     queue: Mutex<Queue>,
+     more: Condvar,
+     files: Mutex<Files>,
++    /// Sampling the renderer's counters must never wait behind a batch of disk writes.
++    committed: AtomicU64,
+     /// So many bytes of data, and no more.
+     most: u64,
+     /// One did not fit any more: no others are taken in this run.
+@@ -247,6 +281,7 @@ impl Store {
+             queue: Mutex::default(),
+             more: Condvar::new(),
+             files: Mutex::new(Files { data, index, ends }),
++            committed: AtomicU64::new(ends[0]),
+             most,
+             full: AtomicBool::new(false),
+             folder: folder.to_owned(),
+@@ -273,10 +308,8 @@ impl Store {
+     /// The same, `there` being what has been read from its place. What is not as it was written is not asked for again.
+     pub(super) fn take(&self, key: &Key, place: &Place, name: &str, there: &[u8], out: &mut [u8]) -> Option<usize> {
+         let bytes = place.bytes as usize;
+-        let right = there.len() == place.all()
+-            && bytes <= out.len()
+-            && place.name as usize == name.len()
+-            && there[..there.len() - bytes] == place.head(key, name)
++        let right = bytes <= out.len()
++            && place.matches(key, name, there)
+             && crc32(0, &there[there.len() - bytes..]) == place.sum;
+         if !right {
+             self.known.write().unwrap_or_else(|e| e.into_inner()).remove(key);
+@@ -298,7 +331,7 @@ impl Store {
+             }
+             queue.bytes += bytes.len();
+         }
+-        let new = New { key, name: name.into(), bytes: bytes.to_vec() };
++        let new = Pending::pack(key, name, bytes);
+         lock(&self.queue).new.push_back(new);
+         self.more.notify_one();
+     }
+@@ -306,15 +339,16 @@ impl Store {
+     /// Writes what is to be kept: what one thread does.
+     pub(super) fn work(&self) {
+         loop {
+-            let new: Vec<New> = {
++            let new: Vec<Pending> = {
+                 let mut queue = lock(&self.queue);
+                 while queue.new.is_empty() {
+                     queue = self.more.wait(queue).unwrap_or_else(|e| e.into_inner());
+                 }
+                 queue.new.drain(..).collect()
+             };
+-            let bytes: usize = new.iter().map(|new| new.bytes.len()).sum();
+-            let written = self.write(&new);
++            // WAITING counts the payload only, exactly as it does at admission.
++            let bytes: usize = new.iter().map(|new| new.payload().len()).sum();
++            let written = self.write_packed(&new);
+             drop(new);
+             if let Err(why) = written {
+                 // (Nothing is taken any more: the bytes that wait stay counted.)
+@@ -326,33 +360,42 @@ impl Store {
+         }
+     }
+ 
++    #[cfg(test)]
+     fn write(&self, new: &[New]) -> io::Result<()> {
++        let packed: Vec<_> = new.iter().map(|n| Pending::pack(n.key, &n.name, &n.bytes)).collect();
++        self.write_packed(&packed)
++    }
++
++    fn write_packed(&self, new: &[Pending]) -> io::Result<()> {
+         if !roomy(&self.folder) {
+             return Err(io::Error::other("there is little room left on the disk"));
+         }
+         let mut files = lock(&self.files);
+         let mut end = files.ends[0];
+         let (mut entries, mut places, mut keys) = (Vec::new(), Vec::new(), HashSet::new());
+-        for New { key, name, bytes } in new {
+-            let place = Place { at: end, name: name.len() as u32, bytes: bytes.len() as u32, sum: crc32(0, bytes) };
++        for item in new {
++            let key = &item.key;
+             let there = self.known.read().unwrap_or_else(|e| e.into_inner()).contains_key(key) || !keys.insert(*key);
+             if there {
+                 continue;
+             }
+-            if end + place.all() as u64 > self.most {
++            if end + item.record.len() as u64 > self.most {
+                 if !self.full.swap(true, Relaxed) {
+                     let (is, most) = (end >> 20, self.most >> 20);
+                     tracing::info!("files: {is} of {most} MiB of unpacked textures are kept, and no more: others are unpacked each time (LARP_DSTORAGE_CACHE_GB)");
+                 }
+                 continue;
+             }
+-            write_at(&files.data, &[&place.head(key, name)[..], bytes].concat(), end)?;
+-            end += place.all() as u64;
++            let bytes = item.payload();
++            let place = Place { at: end, name: item.name, bytes: bytes.len() as u32, sum: crc32(0, bytes) };
++            write_at(&files.data, &item.record, end)?;
++            end += item.record.len() as u64;
+             entries.extend_from_slice(&place.entry(key));
+             places.push((*key, place));
+         }
+         write_at(&files.index, &entries, files.ends[1])?;
+         files.ends = [end, files.ends[1] + entries.len() as u64];
++        self.committed.store(end, Relaxed);
+         self.new.fetch_add(places.len() as u64, Relaxed);
+         self.known.write().unwrap_or_else(|e| e.into_inner()).extend(places);
+         Ok(())
+@@ -361,10 +404,38 @@ impl Store {
+     pub(super) fn line(&self) -> String {
+         let known = self.known.read().unwrap_or_else(|e| e.into_inner()).len();
+         let full = if self.full.load(Relaxed) { " (full)" } else { "" };
+-        format!("{known} textures kept, {} of them new, {} MiB{full}", self.new.load(Relaxed), lock(&self.files).ends[0] >> 20)
++        format!("{known} textures kept, {} of them new, {} MiB{full}", self.new.load(Relaxed), self.committed.load(Relaxed) >> 20)
+     }
+ }
+ 
+ #[cfg(test)]
+ #[path = "store_tests.rs"]
+ mod tests;
++
++#[cfg(test)]
++mod packed_tests {
++    use super::*;
++
++    #[test]
++    fn records_match_the_old_format_and_reject_header_damage() {
++        let key = Key([0x57; KEY]);
++        for name in ["", "stream\\test.rpf", "ação.rpf"] {
++            for n in [0, 1, 8193] {
++                let bytes = vec![0x5a; n];
++                let mut packed = Pending::pack(key, name, &bytes);
++                let place = Place { at: 0, name: name.len() as u32, bytes: n as u32, sum: crc32(0, &bytes) };
++                let mut old = place.head(&key, name);
++                old.extend_from_slice(&bytes);
++                assert_eq!(packed.record, old);
++                assert_eq!(packed.payload(), &bytes[..]);
++                assert!(place.matches(&key, name, &packed.record));
++                assert!(!place.matches(&key, name, &packed.record[1..]));
++                for i in 0..HEAD + name.len() {
++                    packed.record[i] ^= 1;
++                    assert!(!place.matches(&key, name, &packed.record));
++                    packed.record[i] ^= 1;
++                }
++            }
++        }
++    }
++}
+diff --git a/crates/hustler-pc/src/upscaler/frames.rs b/crates/hustler-pc/src/upscaler/frames.rs
+index 742bd44a8be93872acecdcc9cf8fb045a04be0e4..61c5e583ac6388336ed32b7685340130fd990d5f 100644
+--- a/crates/hustler-pc/src/upscaler/frames.rs
++++ b/crates/hustler-pc/src/upscaler/frames.rs
+@@ -560,8 +560,13 @@ impl Feature {
+         let read = [picture, &moved.depth.resource, &moved.motion.resource];
+         // SAFETY: by contract.
+         unsafe {
+-            read.iter().for_each(|t| barrier(list, t, Use::Home, Use::Read));
+-            into.iter().for_each(|t| barrier(list, t, Use::Home, Use::Written));
++            if let [target] = into {
++                crate::render::barriers(list, [(read[0], Use::Home, Use::Read), (read[1], Use::Home, Use::Read),
++                    (read[2], Use::Home, Use::Read), (target, Use::Home, Use::Written)]);
++            } else {
++                read.iter().for_each(|t| barrier(list, t, Use::Home, Use::Read));
++                into.iter().for_each(|t| barrier(list, t, Use::Home, Use::Written));
++            }
+         }
+         let w = self.words;
+         w.number(c"DLSSG.MultiFrameCount", into.len() as u32);
+@@ -574,8 +579,13 @@ impl Feature {
+         });
+         // SAFETY: as above.
+         unsafe {
+-            into.iter().for_each(|t| barrier(list, t, Use::Written, Use::Home));
+-            read.iter().for_each(|t| barrier(list, t, Use::Read, Use::Home));
++            if let [target] = into {
++                crate::render::barriers(list, [(read[0], Use::Read, Use::Home), (read[1], Use::Read, Use::Home),
++                    (read[2], Use::Read, Use::Home), (target, Use::Written, Use::Home)]);
++            } else {
++                into.iter().for_each(|t| barrier(list, t, Use::Written, Use::Home));
++                read.iter().for_each(|t| barrier(list, t, Use::Read, Use::Home));
++            }
+         }
+         done
+     }
+diff --git a/crates/hustler-pc/src/upscaler/mod.rs b/crates/hustler-pc/src/upscaler/mod.rs
+index 54001b0d421d6908382f645792faf71d94f84fb7..05a24e9b4d4c8a71eb560570451a315bdc87c10f 100644
+--- a/crates/hustler-pc/src/upscaler/mod.rs
++++ b/crates/hustler-pc/src/upscaler/mod.rs
+@@ -25,6 +25,7 @@ mod ffx;
+ mod frames;
+ mod frames_fsr;
+ mod fsr;
++pub(crate) mod native_nr;
+ mod ngx;
+ 
+ use crate::engine::camera::{self, Camera, View};
+@@ -398,7 +399,7 @@ fn enlarge(its: &Its, p: &Picture) -> Result<(), String> {
+     let moved = moves.then(|| about(&its.wanted, p, number, camera.filter(|_| view.is_some())));
+     let read = [p.colour, p.depth, p.motion, p.exposure, p.reactive, p.composition];
+     let named = Named { read, written: p.output, surfaces: by_rays.then_some(p.drawn), sharp: sharp(p), moved };
+-    let made = crate::render::upscale(p.list, &named, |list, read, output, surfaces| {
++    let made = crate::render::upscale(p.list, &named, |list, read, output, surfaces, stages| {
+         static SAID: AtomicBool = AtomicBool::new(false);
+         if !SAID.swap(true, Relaxed) {
+             let [colour, depth, motion, exposure, reactive, composition] = read.map(told);
+@@ -409,7 +410,7 @@ fn enlarge(its: &Its, p: &Picture) -> Result<(), String> {
+         }
+         let mut maker = lock(&place(by).ok_or("it is not here yet")?.maker);
+         // SAFETY: a list of ours that is open, and textures in it as shaders read and write them, which stay until the card has run it.
+-        unsafe { record(&mut **maker.as_mut().ok_or("it was not begun")?, list, &its.wanted, p, read, output, guided(surfaces, view.as_ref()), number) }
++        unsafe { record(&mut **maker.as_mut().ok_or("it was not begun")?, list, &its.wanted, p, read, output, guided(surfaces, view.as_ref()), number, stages) }
+     })?;
+     if let Some(all) = jitters(&mut lock(&its.jitters), p.jitter) {
+         tracing::info!("the upscaler: its first {JITTERS} pictures were drawn so far off their pixels' middles: {all}");
+@@ -465,6 +466,7 @@ unsafe fn record(
+     output: &Tex,
+     known: Known,
+     number: (u64, u64),
++    stages: &mut crate::render::clock::Stages<'_>,
+ ) -> Result<Made, String> {
+     let [Some(colour), Some(depth), Some(motion), exposure, reactive, composition] = read else {
+         let [colour, depth, motion, ..] = read.map(told);
+@@ -483,13 +485,18 @@ unsafe fn record(
+     let [reactive, composition] = [reactive, composition].map(|t| or_none(t.filter(|t| holds("a mask", t, p.drawn).is_ok())));
+     let objects = Objects { colour: raw(colour), depth: raw(depth), motion: raw(motion), exposure: or_none(exposure), reactive, composition, output: raw(output) };
+     // (What it is told of the surfaces is there until some frames after this one.)
+-    let by_rays = |dlss: &mut Dlss, (surfaces, view): (&Surfaces, &View)| {
++    let mut by_rays = |dlss: &mut Dlss, (surfaces, view): (&Surfaces, &View)| {
++        stages.mark(crate::render::clock::GUIDES, "guide textures");
+         // SAFETY: by contract.
+         let made = unsafe { surfaces.guides(list, depth, p.drawn, view) }?;
+         let distances = made.distances.as_deref();
+         let guides = Guides { colour: raw(&made.colour), direction: raw(&made.direction), reflection: raw(&made.reflection), distances: or_none(distances), view };
++        stages.mark(crate::render::clock::RECONSTRUCTION, "Ray Reconstruction with hooks");
+         // SAFETY: by contract; ours are at home, where shaders may read them.
+         let went_on = unsafe { dlss.reconstruct(list.as_raw(), wanted, p, objects, guides, number) }?;
++        // SAFETY: the same list and resources as RR, before sharpening, frame generation or layout restoration.
++        // NR is optional. A skipped pass must never cause a second upscale over a successful RR result.
++        unsafe { native_nr::record(list, objects, wanted, p, !went_on, stages) };
+         WITH_DISTANCES.fetch_add(u64::from(distances.is_some()), Relaxed);
+         Ok::<_, String>(went_on)
+     };
+@@ -509,6 +516,7 @@ unsafe fn record(
+             }
+         },
+     }
++    stages.mark(crate::render::clock::RESAMPLE, "ordinary upscaling");
+     // SAFETY: by contract.
+     unsafe { maker.run(list.as_raw(), wanted, p, objects, number) }.map(|went_on| Made { went_on, by_rays: false })
+ }
+@@ -541,6 +549,7 @@ impl Trial {
+         jitter: [f32; 2],
+         known: Option<(&Surfaces, &View)>,
+         upscaler: u64,
++        stages: &mut crate::render::clock::Stages<'_>,
+     ) -> Result<Made, String> {
+         self.1 += 1;
+         let [drawn, upscaled] = sizes;
+@@ -550,7 +559,7 @@ impl Trial {
+         // SAFETY: there for the call.
+         let p = Picture::of(unsafe { Description::at(d.at()) }.expect("a description"));
+         // SAFETY: by contract.
+-        unsafe { record(&mut *self.0, list, &wanted, &p, read, output, known.map(Ok), (upscaler, self.1)) }
++        unsafe { record(&mut *self.0, list, &wanted, &p, read, output, known.map(Ok), (upscaler, self.1), stages) }
+     }
+ 
+     /// Whether there is Ray Reconstruction, or why not.
+diff --git a/crates/hustler-pc/src/upscaler/native_nr.rs b/crates/hustler-pc/src/upscaler/native_nr.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f7c355fe7a16eec06631b416c3dd55ec634dea5
+--- /dev/null
++++ b/crates/hustler-pc/src/upscaler/native_nr.rs
+@@ -0,0 +1,222 @@
++//! Optional post-RR pass. Its output remains the same UAV for sharpening and frame generation.
++//! A single ticket follows a recorded list to its queue. Other frames keep RR if the ticket is busy.
++
++use std::ffi::{CStr, c_void};
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*};
++use std::time::{Duration, Instant};
++
++use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12GraphicsCommandList7};
++use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
++use windows::core::{HSTRING, Interface, PCSTR};
++
++use super::Objects;
++use super::described::{BRIGHT, MOTION_OF_OUTPUT, MOTION_WITH_JITTER, NEAR_IS_ONE, Picture, Wanted};
++use crate::render::clock::Stages;
++
++type Record = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, u32, u32, u32, u32, u32, u32) -> i32;
++type QueueEvent = unsafe extern "C" fn(*mut c_void, *mut c_void);
++type Shutdown = unsafe extern "C" fn();
++type Check = unsafe extern "C" fn() -> i32;
++
++struct Api {
++    prepare: Check,
++    idle: Check,
++    record: Record,
++    before_submit: QueueEvent,
++    submitted: QueueEvent,
++    shutdown: Shutdown,
++}
++
++static API: OnceLock<Option<Api>> = OnceLock::new();
++
++fn load() -> Result<Api, String> {
++    let path = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("native_nr.dll");
++    if !path.is_absolute() {
++        return Err("the executable has no absolute path".into());
++    }
++    // SAFETY: only the adjacent module, with dependency lookup confined to its directory and System32.
++    // Retain the reference until process exit. GPU work and function pointers can outlive a setting change.
++    let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
++    let library = unsafe { LoadLibraryExW(&HSTRING::from(path.as_path()), None, flags) }.map_err(|e| format!("{}: {e}", path.display()))?;
++    let function = |name: &CStr| {
++        // SAFETY: the module is loaded and the export name is null-terminated.
++        unsafe { GetProcAddress(library, PCSTR(name.as_ptr().cast())) }.map(|f| f as usize).ok_or_else(|| format!("missing {}", name.to_string_lossy()))
++    };
++    // SAFETY: these C exports and their signatures are paired with this build of native_nr.dll.
++    unsafe {
++        Ok(Api {
++            prepare: std::mem::transmute::<usize, Check>(function(c"sn_prepare")?),
++            idle: std::mem::transmute::<usize, Check>(function(c"sn_idle")?),
++            record: std::mem::transmute::<usize, Record>(function(c"sn_record")?),
++            before_submit: std::mem::transmute::<usize, QueueEvent>(function(c"sn_before_submit")?),
++            submitted: std::mem::transmute::<usize, QueueEvent>(function(c"sn_submitted")?),
++            shutdown: std::mem::transmute::<usize, Shutdown>(function(c"sn_shutdown")?),
++        })
++    }
++}
++
++const BUSY: u8 = 1;
++const STOPPING: u8 = 2;
++static PREPARING: AtomicBool = AtomicBool::new(false);
++static IDLE_NEEDED: AtomicBool = AtomicBool::new(false);
++
++fn initialized() -> Option<&'static Api> {
++    API.get_or_init(|| {
++        let api = match load() {
++            Ok(api) => api,
++            Err(why) => {
++                tracing::warn!("native NR unavailable, keeping RR output: {why}");
++                return None;
++            }
++        };
++        // SAFETY: the module stays loaded. Only the model file is prepared here, no GPU access.
++        if unsafe { (api.prepare)() } != 1 {
++            tracing::warn!("native NR model check failed, keeping RR output");
++            return None;
++        }
++        Some(api)
++    }).as_ref()
++}
++
++/// The model is pinned against changes while loaded. Hash it once during startup, away from RR.
++pub(crate) fn preflight() {
++    if API.get().is_some() || PREPARING.swap(true, AcqRel) {
++        return;
++    }
++    if std::thread::Builder::new().name("nr-model-check".into()).spawn(|| {
++        let _ = initialized();
++        PREPARING.store(false, Release);
++    }).is_err() {
++        PREPARING.store(false, Release);
++    }
++}
++static STATE: AtomicU8 = AtomicU8::new(0);
++static LAST_SCALE: AtomicU32 = AtomicU32::new(0);
++static RECORDED: AtomicU64 = AtomicU64::new(0);
++static SKIPPED: AtomicU64 = AtomicU64::new(0);
++
++#[cfg(test)]
++static SUBMITTED: AtomicU64 = AtomicU64::new(0);
++
++#[cfg(test)]
++pub(crate) fn test_counts() -> [u64; 3] {
++    [RECORDED.load(Acquire), SUBMITTED.load(Acquire), SKIPPED.load(Acquire)]
++}
++
++/// Original interface address, used only as an opaque identifier. The renderer owns the list and keeps
++/// its pair alive through submission. Do not perform another QueryInterface or AddRef just for the ID.
++pub(crate) struct Pending(usize);
++
++impl Pending {
++    pub(crate) fn acquire(list: &ID3D12GraphicsCommandList7) -> Option<Self> {
++        STATE.compare_exchange(0, BUSY, AcqRel, Acquire).ok().map(|_| Self(list.as_raw() as usize))
++    }
++
++    /// Enqueue a GPU-side dependency before execution if the previous pass used another queue.
++    pub(crate) fn before_submit(&self, queue: &ID3D12CommandQueue) {
++        if let Some(Some(api)) = API.get() {
++            // SAFETY: both the queue and the about-to-run list are live. The ticket prevents shutdown.
++            unsafe { (api.before_submit)(queue.as_raw(), self.0 as *mut c_void) };
++        }
++    }
++
++    /// Called exactly after ExecuteCommandLists on the list's own queue.
++    pub(crate) fn submitted(mut self, queue: &ID3D12CommandQueue) {
++        if let Some(Some(api)) = API.get() {
++            // SAFETY: both the queue and the just-submitted list are live. The ticket prevents shutdown.
++            unsafe { (api.submitted)(queue.as_raw(), self.0 as *mut c_void) };
++            #[cfg(test)]
++            SUBMITTED.fetch_add(1, Release);
++        }
++        self.0 = 0;
++    }
++}
++
++impl Drop for Pending {
++    fn drop(&mut self) {
++        if self.0 != 0 {
++            // The engine discarded this list. No fence can signal for it and its history was never written.
++            if let Some(Some(api)) = API.get() {
++                // SAFETY: a null queue cancels the reservation by ID without touching or submitting the list.
++                unsafe { (api.submitted)(std::ptr::null_mut(), self.0 as *mut c_void) };
++            }
++            skipped("list discarded", 0);
++        }
++        STATE.fetch_and(!BUSY, Release);
++    }
++}
++
++fn skipped(reason: &str, code: i32) {
++    LAST_SCALE.store(0, Relaxed);
++    let count = SKIPPED.fetch_add(1, Relaxed) + 1;
++    if count <= 3 || count.is_multiple_of(300) {
++        tracing::warn!("native NR: keeping RR output ({reason}, status {code}, {count} skipped)");
++    }
++}
++
++/// # Safety
++/// Same list, textures and lifetimes as the successful RR call immediately before this one.
++pub(super) unsafe fn record(list: &ID3D12GraphicsCommandList7, objects: Objects, wanted: &Wanted, p: &Picture, reset: bool, stages: &mut Stages<'_>) {
++    let scale = crate::settings::direct_nr_scale();
++    if scale == 0 {
++        if LAST_SCALE.load(Relaxed) != 0 {
++            LAST_SCALE.store(0, Relaxed);
++        }
++        if IDLE_NEEDED.load(Relaxed) && let Some(Some(api)) = API.get() {
++            // SAFETY: serialized with submission and shutdown in the module. No list is borrowed.
++            IDLE_NEEDED.store(unsafe { (api.idle)() } != 0, Relaxed);
++        }
++        return;
++    }
++    if PREPARING.load(Acquire) {
++        return;
++    }
++    // This ABI accepts linear HDR, reversed depth and pixel-space, unjittered, render-resolution motion.
++    let mask = BRIGHT | NEAR_IS_ONE | MOTION_OF_OUTPUT | MOTION_WITH_JITTER;
++    if wanted.how & mask != (BRIGHT | NEAR_IS_ONE) || p.sound().motion_scale != [1.0, 1.0] {
++        skipped("incompatible texture conventions", 0);
++        return;
++    }
++    let Some(api) = initialized() else { return };
++    if !stages.begin_nr() {
++        skipped("no free submission ticket", 0);
++        return;
++    }
++    let [w, h] = p.upscaled;
++    let [iw, ih] = p.drawn;
++    let first = LAST_SCALE.swap(scale, Relaxed) != scale;
++    if !IDLE_NEEDED.load(Relaxed) {
++        IDLE_NEEDED.store(true, Relaxed);
++    }
++    // SAFETY: the output is writable, the motion and depth are readable. The pass restores these layouts.
++    // Retain the ticket even for a refused pass in case initialization already recorded GPU work.
++    let status = unsafe { (api.record)(list.as_raw(), objects.output, objects.motion, objects.depth, w, h, iw, ih, (reset || first).into(), scale) };
++    if status > 0 {
++        if RECORDED.fetch_add(1, Relaxed) == 0 {
++            tracing::info!("native NR: first pass recorded after RR, {iw}x{ih} to {w}x{h}, scale {scale}%");
++        }
++    } else {
++        skipped("pass declined", status);
++    }
++}
++
++/// Normal exit only. HUSTLER has no global GPU drain and terminates with its other threads still live.
++/// Close the gate before checking for the last submission. The module waits for its own signalled fences.
++pub(crate) fn shutdown() {
++    if STATE.fetch_or(STOPPING, AcqRel) & STOPPING != 0 {
++        return;
++    }
++    let Some(Some(api)) = API.get() else { return };
++    let began = Instant::now();
++    while STATE.load(Acquire) & BUSY != 0 {
++        if began.elapsed() >= Duration::from_millis(250) {
++            tracing::warn!("native NR: list still pending at exit, retaining resources until process termination");
++            return;
++        }
++        std::thread::sleep(Duration::from_millis(1));
++    }
++    // SAFETY: no further record or submission can start. The module owns its outstanding GPU fences.
++    unsafe { (api.shutdown)() };
++    tracing::info!("native NR: {} recorded, {} skipped", RECORDED.load(Relaxed), SKIPPED.load(Relaxed));
++}
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index 0de1f821e13e01dfcf4431452fa01e8faf98209b..d746856f5e523e3f76bda2dd3e27ca96ee2e1bdc 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -1147,8 +1147,8 @@ pub const SETTINGS: &[Setting] = &[
+     Setting {
+         key: "neural_rendering",
+         page: Page::Picture,
+-        label: "Neural Rendering (DLSS 5)",
+-        about: "Off by default. Native Windows + upscaler. Get Runtimes in System. RTX 50 uses NVIDIA-signed NGX. RTX 20/30/40 uses hash-pinned openNR.",
++        label: "Neural Rendering (direct FP16)",
++        about: "Experimental direct FP16 pass after DLSS Ray Reconstruction. Requires RR, the local model and the direct profile. Other paths retain the original image.",
+         target: Target::NeuralRendering,
+         choices: &[c("off", 0.0), c("on", 1.0)],
+         when: When::Now,
+@@ -1158,9 +1158,9 @@ pub const SETTINGS: &[Setting] = &[
+         key: "neural_rendering_scale",
+         page: Page::Picture,
+         label: "Neural Rendering resolution",
+-        about: "Sets the model resolution. Lower settings reduce GPU work and fine detail. The display resolution stays the same.",
++        about: "Sets the model resolution. 58% matches the previous Uplift comparison at 3440 x 1440. Higher settings use more GPU time and VRAM.",
+         target: Target::NeuralRenderingScale,
+-        choices: &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5)],
++        choices: &[c("100%", 1.0), c("75%", 0.75), c("58%", 0.58), c("50%", 0.5)],
+         when: When::Now,
+         env: None,
+     },
+diff --git a/crates/larp-gpu/build.rs b/crates/larp-gpu/build.rs
+index e7c7e6a64f905658370ad14343f08b0d2f9820b4..183c1b12458d812152cfefa4930dfb5403de2f62 100644
+--- a/crates/larp-gpu/build.rs
++++ b/crates/larp-gpu/build.rs
+@@ -4,2 +4,8 @@
+ fn main() {
++    // The standalone test tools must use the same Agility runtime as the game.
++    if std::env::var_os("NATIVE_TEST_SDK620").is_some() {
++        println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKVersion,DATA");
++        println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKPath,DATA");
++    }
++    println!("cargo:rerun-if-env-changed=NATIVE_TEST_SDK620");
+     println!("cargo:rerun-if-changed=d3d12ma");
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index cb688d849b4ee5095eb83b746125e5698ede737f..2f8ca4e8422732011fc8ec4d715168bbcde086a2 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -244,3 +244,7 @@ fn enabled_by_default(name: &str) -> bool {
+         value == "0" || value.eq_ignore_ascii_case("off")
+     })
+ }
++
++#[cfg(all(test, target_os = "windows"))]
++#[path = "../../../apps/larp/src/agility.rs"]
++mod test_agility;
