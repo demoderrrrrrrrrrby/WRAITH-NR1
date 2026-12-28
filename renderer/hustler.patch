@@ -1,8 +1,8 @@
 diff --git a/apps/game/src/lib.rs b/apps/game/src/lib.rs
-index bb54ed1c535fdb69e6568699354cd2f8bab6681c..1cbdde694db286c22912fc206676cbb8a7a8909e 100644
+index bb54ed1c535fdb69e6568699354cd2f8bab6681c..0aecdd182790455ad9fc79f12544ef676ffd6782 100644
 --- a/apps/game/src/lib.rs
 +++ b/apps/game/src/lib.rs
-@@ -21,6 +21,12 @@ pub unsafe extern "system" fn hustler_start() {
+@@ -21,6 +21,18 @@ pub unsafe extern "system" fn hustler_start() {
      core::arch::naked_asm!("sub rsp, 40", "call {begin}", "add rsp, 40", "jmp rax", begin = sym begin)
  }
  
@@ -10,6 +10,12 @@ index bb54ed1c535fdb69e6568699354cd2f8bab6681c..1cbdde694db286c22912fc206676cbb8
 +#[unsafe(no_mangle)]
 +pub extern "C" fn WraithRoomWeight(weight: f32) {
 +    hustler_pc::render::indoor::set(weight);
++}
++
++/// Separate clock signal. A missing clock must leave the indoor guide intact.
++#[unsafe(no_mangle)]
++pub extern "C" fn WraithDaylightWeight(weight: f32) {
++    hustler_pc::render::indoor::set_daylight(weight);
 +}
 +
  extern "system" fn begin() -> usize {
@@ -1369,10 +1375,10 @@ index 5060f4dff88239447bd684845b3375a5baf7088f..bb83599ae801ad7e220be96bacdc8ed7
      });
 diff --git a/crates/hustler-pc/src/render/indoor.rs b/crates/hustler-pc/src/render/indoor.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..30c3eacb026bcea873cb56d1332daff3ab447189
+index 0000000000000000000000000000000000000000..20ce210b9734a679dafa99814ba1af0f43a543ae
 --- /dev/null
 +++ b/crates/hustler-pc/src/render/indoor.rs
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,111 @@
 +//! Interior weight for reflection fallback shaders. Only the optional shader
 +//! variants declare this value in a previously unused word of their b0.
 +//! The script side reads the primary view, fades at doors and never calls
@@ -1409,6 +1415,48 @@ index 0000000000000000000000000000000000000000..30c3eacb026bcea873cb56d1332daff3
 +    }
 +    #[cfg(test)]
 +    let _ = prior;
++}
++
++// The sky fallback and the ordinary indoor guides use different sources.
++// The script thread reads the clock. An older plugin leaves SKY1 at zero.
++pub(super) const SKY: u32 = 0x534B_5931;
++static DAYLIGHT: AtomicU64 = AtomicU64::new(0);
++
++pub fn set_daylight(value: f32) {
++    let next = new_sample(now(), value);
++    let prior = DAYLIGHT.swap(next, Ordering::Relaxed);
++    #[cfg(not(test))]
++    if (prior as u32 == 0) != (next as u32 == 0) {
++        tracing::info!("WRAITH sky: daylight signal {}", if next as u32 == 0 { "inactive" } else { "active" });
++    }
++    #[cfg(test)]
++    let _ = prior;
++}
++
++fn combine(t: u32, room: u64, daylight: u64) -> u32 {
++    (f32::from_bits(read_sample(t, room)) * f32::from_bits(read_sample(t, daylight))).to_bits()
++}
++
++pub(super) fn sky_word() -> u32 {
++    let room = SAMPLE.load(Ordering::Relaxed);
++    if room as u32 == 0 { return 0; }
++    let daylight = DAYLIGHT.load(Ordering::Relaxed);
++    if daylight as u32 == 0 { return 0; }
++    combine(now(), room, daylight)
++}
++
++#[cfg(test)]
++#[test]
++fn independent_sky_inputs() {
++    assert_ne!(SKY, ROOM);
++    let room = new_sample(900, 0.75);
++    let light = new_sample(950, 0.5);
++    assert_eq!(combine(1000, room, light), 0.375_f32.to_bits());
++    for off in [0, new_sample(0, 1.), new_sample(950, f32::NAN), new_sample(950, 0.)] {
++        assert_eq!(combine(1001, off, light), 0);
++        assert_eq!(combine(1001, room, off), 0);
++    }
++    assert_eq!(combine(10, new_sample(u32::MAX - 15, 1.), new_sample(5, 1.)), 1_f32.to_bits());
 +}
 +
 +pub(super) fn word() -> u32 {
@@ -1763,7 +1811,7 @@ index 923aaa45265852e67ea829474fa0c4227f58b75b..764e87b7bca2f2bfe4d2a20b0cf7d21c
      }
      free
 diff --git a/crates/hustler-pc/src/render/recorder.rs b/crates/hustler-pc/src/render/recorder.rs
-index e81665916764a5d1410fe52df0972701eea3a255..40020333de358c4842cece86193d2c799280b08b 100644
+index e81665916764a5d1410fe52df0972701eea3a255..f2170fd3f7c71d1211fa3acd9cae6a653bae8238 100644
 --- a/crates/hustler-pc/src/render/recorder.rs
 +++ b/crates/hustler-pc/src/render/recorder.rs
 @@ -94,12 +94,14 @@ pub(crate) struct Open {
@@ -1856,10 +1904,11 @@ index e81665916764a5d1410fe52df0972701eea3a255..40020333de358c4842cece86193d2c79
                  if kept && v.what & word::TABLE != 0 && is_set(v) {
                      continue;
                  }
-@@ -2866,6 +2884,7 @@ impl Recorder {
+@@ -2866,6 +2884,8 @@ impl Recorder {
                  let at = roots.table_at(slot).and_then(|i| unsafe { self.structure_named(n, i, entry) }).unwrap_or(0);
                  if high { (at >> 32) as u32 } else { at as u32 }
              }
++            Some(&(_, Source::Other(super::indoor::SKY))) => super::indoor::sky_word(),
 +            Some(&(_, Source::Other(super::indoor::ROOM))) => super::indoor::word(),
              Some(&(_, Source::Other(what))) => {
                  self.r.why(&format!("a program wants a word of kind {what:#x}"));

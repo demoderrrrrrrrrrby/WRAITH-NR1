@@ -4,6 +4,7 @@
 /renderer/reflections/*
 !/renderer/reflections/README.md
 !/renderer/reflections/steady.py
+!/renderer/reflections/sky.py
 !/renderer/reflections/room/
 /renderer/reflections/room/*
 !/renderer/reflections/room/.gitignore

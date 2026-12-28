@@ -16,6 +16,22 @@ The builder checks the Native 18 input fingerprints, binding records and index. 
 
 The mask shader now uses 256 noise phases, reducing repetition against the camera jitter. The glass resolve keeps the previous reflection at pixels with no new ray and handles sparse tiles without an unsigned subtraction wrapping into the dense path. Credit goes to [Bionov’s temporal sampling work](https://github.com/larp-more-better/larp-more-better/pull/552), Pina Colada and ZakME for sparse glass through Scarlett’s prior-base branch, and YourDevil54 for the related [Darner notes](https://git.gtahub.st/TrustNo1/Darner/issues/1309). The builder implements these ideas for two specific Native 18 programs.
 
+## Daylight inside buildings
+
+An optional five-program experiment addresses rough, bright reflections reported in daylight that clear up around midnight. It changes the environment contribution when a ray misses or needs fallback lighting, before the floor filter and Ray Reconstruction. It does not change HDR exposure or force nighttime. It can also dim legitimate reflections of bright windows. The camera signal covers the view, so inspect exterior objects seen through open doors.
+
+For each RGB sample, the threshold is the greater of 0.5 and three times the strongest local channel. Below that threshold, the original result passes through. Above it, the transmitted contribution is scaled by the threshold divided by the threshold plus half of the excess. All three channels share a gain. The [room plugin](room/README.md) supplies the indoor and clock weights. The renderer fades the correction to zero outdoors or at night. Ambient energy alone cannot grow without bound at full strength.
+
+Build the updated renderer and room plugin first. Use the same Python environment and SDK described above. Run the [sky builder](sky.py) in a separate output directory.
+
+```powershell
+.\.venv\Scripts\python.exe sky.py --pack .\input\render.pack --out .\daylight
+```
+
+Copy the generated render-corrected.pack beside render.pack in an isolated renderer directory. Keep any existing custom pack backed up. This version needs no companion index. Leave the steady pack in place. To compare, set LARP_PC_RENDER_CORRECTED to 0 for a game-only restart. Return to the same room at the same hour with the same camera, weather and exposure. Check a daytime view first, then a midnight control.
+
+All five programs passed pipeline creation on a local RTX 4070 Ti. A software test of the lighting equation exercised 419,900 cases, including inactive views, transitions and extreme brightness. These checks establish compatibility and numerical behavior. They cannot establish a visual fix across interiors or a performance gain.
+
 ## Input to Ray Reconstruction
 
 The [room plugin](room/README.md) sends a filtered camera signal to WraithRoomWeight. Build it separately and put WraithRoom.asi in the test profile’s existing ViceHook mods directory. No SDK is included. Without a fresh signal the indoor correction is off.
