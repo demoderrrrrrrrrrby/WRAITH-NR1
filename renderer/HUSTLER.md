@@ -16,6 +16,12 @@ These source changes are dated 27 December 2026. They apply to **HUSTLER Native 
 - The FPS headline samples successful presentations over time, including generated pictures. The adjacent frame times still measure the engine.
 - Developers can opt into local capture with the WRAITH_TRACE_DIR environment variable. Use a private directory and create an empty file named request inside it for one capture. This writes large FP16 scene, reconstruction input, reconstructed, neural, normal and specular buffers. Keep diagnostic data out of submissions.
 
+### Optional asset workers
+
+The file reader normally starts one worker per four available logical processors, with a minimum of two and a maximum of six. Set WRAITH_READ_WORKERS to 7 on systems with at least 21 logical processors, or 8 with at least 24, to test more parallel unpacking. Every other value preserves the default. Remove the override to go back. The startup log reports the selected count.
+
+The workers sleep on the existing Windows completion port when there is no work. Read count, byte limits, priority lanes, renderer threads and simulation settings are unchanged. More workers can retain extra temporary buffers. Compare urgent read times and frame-time outliers on the same route before keeping an override. No FPS gain is assumed.
+
 ## Apply to an unmodified checkout
 
 Use Windows x64, Git, the Rust MSVC toolchain, Visual C++ build tools and the Windows SDK with DXC. Rust 1.98.1 and SDK 10.0.26100.0 were used locally. Start in a clean checkout of the commit above and keep the patch in the parent directory. Preserve the patch bytes because upstream source files use different line endings. Use a fresh checkout with Git line-ending conversion disabled.
