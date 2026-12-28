@@ -68,11 +68,13 @@ cargo build --locked --release -p hustler-game --lib
 if ($LASTEXITCODE) { throw 'Renderer build failed' }
 ```
 
+The library build produces the renderer DLL. Use the [daylight setup guide](DAYLIGHT.md) to package it with the plugin and the three reflection files for your existing host.
+
 The optional C++ bridge is built separately. Without a compatible local bridge and model, leave neural rendering disabled. The quality mode of the upscaler and the resolution of the neural pass are separate settings. This source patch does not supply a playable installation.
 
 ## Checks
 
-A clean Git index at the pinned revision accepted the patch with whitespace checks enabled. All 52 resulting source files matched the development tree after line-ending normalization except for two synthetic path strings in a cache unit test, which use relative names here. The 14 rebuilt helper shaders matched the development outputs byte for byte. These checks cover the patch and shader builds. Performance depends on the workload, driver and device.
+A clean Git index at the pinned revision accepted the patch with whitespace checks enabled. All 53 resulting source files matched the development tree after line-ending normalization except for two synthetic path strings in a cache unit test, which use relative names here. The 14 rebuilt helper shaders matched the development outputs byte for byte. These checks cover the patch and shader builds. Performance depends on the workload, driver and device.
 
 ## Credit and licensing
 

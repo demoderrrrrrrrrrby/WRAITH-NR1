@@ -1,4 +1,6 @@
-# WRAITH NR1 reflection tests
+# WRAITH NR1 reflections
+
+For the full setup, use the [daylight build and launch tool](../DAYLIGHT.md). The sections below cover the individual components.
 
 Use the [renderer build](../HUSTLER.md) with its two guide shaders. Keep a copy of your current build and close the game before changing files. These optional components are independent. Start with one change at a time in a separate test installation.
 
@@ -58,5 +60,5 @@ The active shader reuses the guide dispatch and writes a separate RGBA16F scene 
 
 The two steady programs passed SDK validation and compute pipeline creation on an RTX 4070 Ti. The production guide shader passed software D3D12 tests of depth edges, dark coverage, highlight support, odd sizes and chrome. These checks do not establish an FPS gain or guarantee correct reflections in every scene. Compare a fixed camera and a moving camera at the same exposure. For performance, run without captures and compare real frame times separately from displayed FPS.
 
-To revert, exit the game, remove the test plugin and the two generated sidecars from the test installation, clear the two environment overrides and restore the previous renderer. Keep the original pack and index intact. Do not publish generated shaders, local captures, save data or SDK files.
+To revert, exit the game and restore the previous renderer, room plugin and three sidecar files. These are render-steady.pack, render-steady-entries.bin and render-corrected.pack. Remove only update files that had no predecessor. Return to your usual launcher and clear any of the four reflection overrides you added manually. Keep the original pack and index intact. Do not publish generated shaders, local captures, save data or SDK files.
 
