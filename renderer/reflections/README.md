@@ -22,9 +22,17 @@ The [room plugin](room/README.md) sends a filtered camera signal to WraithRoomWe
 
 The indoor path bounds isolated highlights using directional support from neighboring samples. A second check looks for repeated dark coverage gaps surrounded by a level horizontal surface. It requires matching depth, agreement between the four nearest pixels and valid samples across the wider neighborhood. Thin or patterned detail can resemble a gap. Inspect lettering, grout lines, glass edges and moving characters.
 
-On glossy horizontal surfaces the indoor path now samples both pixel parities in a 3 × 3 neighborhood. The previous dark-gap repair targeted rougher surfaces and missed the grain on shiny tiles. The new path estimates local variation after accounting for a linear brightness gradient. It checks depth, normal, base color and roughness, and protects lines with support on opposite sides. A separate limit keeps isolated HDR points from bleeding into adjacent pixels. The correction runs in linear color before Ray Reconstruction and the output tone mapper.
+### Indoor floors
 
-In two shop regions a software replay reduced the mean absolute difference between each pixel and its four immediate neighbors by about 77–78%. Mean luminance changed by less than 0.5%. The test used captured scene colors and roughness with uniform proxy depth, base color, specular response and floor orientation. It measures spatial variation, which includes real detail. It cannot establish how the image looks in motion. Check grout, reflections, fine lettering and edges during a camera pan.
+The old 0.35 roughness cutoff split individual wooden planks. Neighboring pixels could receive different treatment as the view changed. The new shader fades its influence across a roughness range and checks the surface angle and reflectance. It samples both pixel parities in a 3 × 3 neighborhood and rejects depth, orientation and material boundaries. It looks for isolated bright and dark centers separately from noise in the surrounding pixels. Opposing samples protect thin lines. High variance increases the contribution of an inverse-luminance average, limiting how much a bright outlier can light its neighbors.
+
+The distance guide previously blended a measured hit directly toward 64 meters. Over roughness 0.36 to 0.46, a synthetic three-meter hit produced guide values from 3.4 to 53.2 meters. The indoor floor path now blends reciprocal distances, which better tracks parallax. On the same test, values ranged from 3.0 to 3.93 meters. This changes the guidance supplied to Ray Reconstruction. It leaves the geometry and actual ray lengths alone.
+
+A software Direct3D 12 replay used captured wood-floor lighting, normals and roughness with uniform proxy depth, base color and reflectance. In the brightest test region, the mean absolute difference between each pixel and its four nearest neighbors fell from 0.0495 in the previous filter to 0.0189. Mean luminance there was 18.5% below the unfiltered input. The whole crop was 8.6% darker than the input. Check for lost detail and muted highlights. This spatial measurement includes texture detail and cannot measure motion stability or FPS.
+
+For an independent test of the engine’s earlier reflection filter, set Cleaner reflections to Medium before starting the game. This increases its neighbor count on the half-resolution path while keeping the ray grid unchanged. The local test launcher uses that option. The source patch leaves your preset and the option’s default alone.
+
+### Polished metal
 
 For smooth reflective metal, set WRAITH_CHROME to 1 in the launch environment. This works outdoors too. It blends local color only when at least four neighbors agree on the material, orientation, depth and relative brightness. The center retains its luminance before FP16 rounding. Check small colored reflections and wheel edges during motion.
 

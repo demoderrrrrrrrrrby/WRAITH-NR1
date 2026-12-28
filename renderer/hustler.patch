@@ -37,7 +37,7 @@ index 0000000000000000000000000000000000000000..8508e92264f8f3f447ad6bb336fecf58
 +    println!("cargo:rerun-if-env-changed=NATIVE_TEST_SDK620");
 +}
 diff --git a/crates/hustler-pc/shaders/guides.hlsl b/crates/hustler-pc/shaders/guides.hlsl
-index 2f5161f9e79720c23e4ae1ff14250937d516bbb4..b08171a8b829247082d0f3dd74ec90f356779286 100644
+index 2f5161f9e79720c23e4ae1ff14250937d516bbb4..1c7f5da9e1dee76ed801468f2de739b0c0c4a3fc 100644
 --- a/crates/hustler-pc/shaders/guides.hlsl
 +++ b/crates/hustler-pc/shaders/guides.hlsl
 @@ -10,13 +10,20 @@
@@ -178,7 +178,7 @@ index 2f5161f9e79720c23e4ae1ff14250937d516bbb4..b08171a8b829247082d0f3dd74ec90f3
          return;
      }
      float rough = saturate(1.0 - t.x);
-@@ -108,7 +172,15 @@ float distance_at(uint2 at) {
+@@ -108,7 +172,29 @@ float distance_at(uint2 at) {
      float3 eye = normalize(back.xyz - clip.x * right.w * right.xyz - clip.y * up.w * up.xyz);
      colour[at] = float4(c.rgb, 1.0);
      direction_roughness[at] = float4(n, rough);
@@ -187,10 +187,24 @@ index 2f5161f9e79720c23e4ae1ff14250937d516bbb4..b08171a8b829247082d0f3dd74ec90f3
 +    reflection[at] = float4(spec, 1.0);
 +#ifdef WRAITH_ROOM
 +    int2 last = int2(width, height) - 1;
-+    float4 light = stabilize(int2(at), last, rough, peakRGB(spec), room);
++    float floorMix = floorWeight(n.z, rough, peakRGB(1.0 - a * a));
++    float4 light = stabilize(int2(at), last, rough, peakRGB(spec), room, floorMix);
 +    [branch] if (chrome != 0 && rough < 0.15 && peakRGB(1.0 - a * a) > 0.5)
 +        light = polish(int2(at), last, n, light);
 +    stable_scene[at] = light;
++#endif
++#ifdef WRAITH_ROOM
++    // Distance is a parallax guide. Interpolate its reciprocal on rough
++    // floors so nearby hits do not jump tens of metres across a plank.
++    // Crossfade the two guides in the same domain at doors and boundaries.
++    float blend = saturate(room)*floorMix;
++    [branch] if (blend > 0.0 && (flags & 1) != 0 && rough > SMOOTH) {
++        float hit = distance_at(at,group.xy);
++        float old = lerp(FAR,hit,saturate((ROUGH-rough)/(ROUGH-SMOOTH)));
++        float inv = lerp(rcp(hit),rcp(FAR),smoothstep(0.415,0.55,rough));
++        distances[at] = clamp(rcp(lerp(rcp(old),inv,blend)),0.12,FAR);
++        return;
++    }
 +#endif
      bool known = (flags & 1) != 0 && rough < ROUGH;
 -    distances[at] = known ? lerp(FAR, distance_at(at), saturate((ROUGH - rough) / (ROUGH - SMOOTH))) : FAR;
@@ -267,27 +281,34 @@ index 5d76ebfb37ab8858af37e08c13842de3b811789c..4c2a4321ad68467f4e5ebc77a1a1df82
  }
 diff --git a/crates/hustler-pc/shaders/spark.hlsli b/crates/hustler-pc/shaders/spark.hlsli
 new file mode 100644
-index 0000000000000000000000000000000000000000..2518e8a9d675ceabbee77153ceb998887368c239
+index 0000000000000000000000000000000000000000..d95019e3954b233561703f89a308f3a29a7ffcd8
 --- /dev/null
 +++ b/crates/hustler-pc/shaders/spark.hlsli
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,179 @@
 +// Limit poorly supported specular spikes in the input to reconstruction.
 +// Read a distinct SRV and write a separate UAV. Never sample another lane's output.
 +float peakRGB(float3 rgb) {
 +    return max(rgb.r, max(rgb.g, rgb.b));
 +}
 +
-+// For indoor flat gloss, resolve high-frequency variance across both
-+// checkerboard phases. Keep the center when the lighting is coherent.
-+// Avoid filtering authored lines, changes of material and silhouettes.
++// Fade the floor treatment by material. A hard gloss boundary was cutting
++// straight through the same boards as the camera moved.
++float floorWeight(float up, float rough, float reflectance) {
++    return smoothstep(0.004,0.02,reflectance) * smoothstep(0.975,0.992,up) * smoothstep(0.075,0.115,rough)
++         * (1.0-smoothstep(0.46,0.55,rough)) * (1.0-smoothstep(0.25,0.42,reflectance));
++}
++
++// Sample both parities on the same surface. Isolate a missing or hot center
++// independently of neighbor variance. A line has two-sided support.
 +float4 levelGloss(int2 at, float z, float4 src, float rough, float amount, float3 color) {
 +    static const int2 stepTo[4] = { int2(1,0), int2(0,1), int2(1,1), int2(1,-1) };
 +    const float3 lum = float3(0.2126, 0.7152, 0.0722);
 +    float y = dot(lum,src.rgb);
-+    if (!(y > 0.0001) || any(src.rgb < 0.0)) return src;
++    if (!(y > 0.0001 && y < 16000.0) || any(src.rgb < 0.0)) return src;
 +    float3 total = 0;
 +    float4 pos, neg;
-+    float delta = 0;
++    float3 taps[8];
++    float delta = 0, spread = 0;
 +    bool valid = true;
 +    [unroll] for (uint i=0; i<4; ++i) {
 +        [unroll] for (uint j=0; j<2; ++j) {
@@ -296,41 +317,60 @@ index 0000000000000000000000000000000000000000..2518e8a9d675ceabbee77153ceb99888
 +            float3 c = radiance[p].rgb;
 +            float l = dot(lum, c);
 +            if (j == 0) pos[i]=l; else neg[i]=l;
-+            float3 d = abs(colour_in[p].rgb - color);
-+            delta = max(delta,peakRGB(d));
++            taps[2*i+j] = c;
++            delta = max(delta,peakRGB(abs(colour_in[p].rgb - color)));
++            spread = max(spread,abs((1.0-t.x)-rough));
 +            valid = valid && abs(surfaceDepth(p)-z) < 0.018*z && direction_of(t).z > 0.97
-+                  && abs((1.0-t.x)-rough) < 0.135 && all(c >= 0.0) && l < 16000.0;
++                  && all(c >= 0.0) && l < 16000.0;
 +            total += c;
 +        }
 +    }
-+    if (!valid || delta >= 0.12) return src;
-+    // Sum of opposing differences measures broad gradients. Suppress only
-+    // excess cross-direction variation. Uniform light and ramps pass through.
++    float coverage = amount * (1.0-smoothstep(0.055,0.12,delta)) * (1.0-smoothstep(0.12,0.21,spread));
++    if (!valid || coverage <= 0.0) return src;
 +    float mean = dot(total,lum)*0.125;
-+    // An isolated HDR point must not spill across the entire neighborhood.
-+    float4 hi = max(pos,neg);
++    float4 hi = max(pos,neg), lo = min(pos,neg);
 +    float brightest = max(max(hi.x,hi.y),max(hi.z,hi.w));
-+    if (y > max(2.0*brightest,0.0001))
-+        return float4(src.rgb * lerp(1.0,max(2.0*brightest,0.0001)/y,amount),src.a);
-+    if (brightest > 4.0*mean) return src;
++    float darkest = min(min(lo.x,lo.y),min(lo.z,lo.w));
++    // Do not spread extreme HDR energy to adjacent pixels. Keep hue for
++    // unbounded points, including very small emissive details.
++    if (y > max(8.0*brightest,0.0001))
++        return float4(src.rgb * lerp(1.0,max(1.15*brightest,0.0001)/y,coverage),src.a);
++    if (brightest > 4.0*mean || mean < 0.0001) return src;
++    float isolated = smoothstep(0.22,0.60,max(y-brightest,darkest-y)/mean);
 +    float4 a = pos-mean, b = neg-mean;
 +    float variance = (dot(a,a)+dot(b,b))*0.125;
 +    float4 diff = pos-neg;
 +    float2 slope = diff.xy + float2(diff.z+diff.w,diff.z-diff.w);
-+    float power = max(0.0, variance - dot(slope,slope)/48.0);
-+    float energy = max(1e-8,mean*mean);
-+    float noise = saturate((power/energy - 0.004)*19.0);
++    float power = max(0.0, variance - dot(slope,slope)/48.0) / (mean*mean);
++    float noise = saturate((power-0.004)*19.0);
 +    float4 support = max(abs(pos-y),abs(neg-y));
 +    float strongest = min(min(support.x,support.y),min(support.z,support.w));
 +    float contrast = abs(mean-y);
-+    float detail = saturate((contrast - 0.25*mean - 2.5*strongest) / max(0.0001,mean*0.22));
-+    float weight = amount * noise * (1.0-detail) * saturate(2.0-delta*17.0);
-+    float3 average = (total+src.rgb)* (1.0/9.0);
-+    return float4(lerp(src.rgb,average,0.91*weight),src.a);
++    float detail = saturate((contrast - 0.25*mean - 2.5*strongest) / (mean*0.22));
++    float weight = max(isolated,noise*(1.0-detail));
++    if (weight <= 0.0) return src;
++    // Ordinary averaging conserves the energy of a faulty ray and paints
++    // it onto eight more pixels. Use a normalized inverse-luminance mean
++    // on high variance, with a local bias so shadows cannot take over.
++    float bias = max(0.0001,0.42*mean);
++    float center = (1.0-isolated) / (bias+y);
++    float3 acc = center*src.rgb;
++    float sum = center;
++    [unroll] for (uint k=0; k<4; ++k) {
++        float2 w = rcp(bias+float2(pos[k],neg[k]));
++        acc += w.x*taps[2*k]+w.y*taps[2*k+1];
++        sum += w.x+w.y;
++    }
++    float3 arithmetic = (total+(1.0-isolated)*src.rgb)/(9.0-isolated);
++    float robust = smoothstep(0.06,0.43,power)*lerp(0.45,1.0,smoothstep(0.20,0.30,rough));
++    float3 estimate = lerp(arithmetic,acc/sum,robust);
++    return float4(lerp(src.rgb,estimate,coverage*weight),src.a);
 +}
 +
 +
-+float4 stabilize(int2 at, int2 last, float rough, float spec, float weight) {
++
++
++float4 stabilize(int2 at, int2 last, float rough, float spec, float weight, float floorMix) {
 +    float4 src = radiance[at];
 +    float y = peakRGB(src.rgb);
 +    float strength = saturate(weight) * saturate((spec - 0.012) * 64.0)
@@ -339,9 +379,8 @@ index 0000000000000000000000000000000000000000..2518e8a9d675ceabbee77153ceb99888
 +    float z = surfaceDepth(at);
 +    if (!(z > 0.0)) return src;
 +
-+    [branch] if (rough >= 0.08 && rough < 0.35 && spec > 0.035 &&
-+                 all(at >= 1) && all(at < last) && surfaceUp(at) > 0.985) {
-+        return levelGloss(at,z,src,rough,strength,colour_in[at].rgb);
++    [branch] if (floorMix > 0.0 && all(at >= 1) && all(at < last)) {
++        return levelGloss(at,z,src,rough,strength*floorMix,colour_in[at].rgb);
 +    }
 +
 +    // Diagonals sample the immediate neighbourhood. Axial offsets skip
