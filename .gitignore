@@ -1,5 +1,17 @@
 # Local checkouts and SDKs
 /renderer/*/
+!/renderer/reflections/
+/renderer/reflections/*
+!/renderer/reflections/README.md
+!/renderer/reflections/steady.py
+!/renderer/reflections/room/
+/renderer/reflections/room/*
+!/renderer/reflections/room/.gitignore
+!/renderer/reflections/room/README.md
+!/renderer/reflections/room/Build-Room.cmd
+!/renderer/reflections/room/check.cpp
+!/renderer/reflections/room/room.h
+!/renderer/reflections/room/room.cpp
 /bridge/*/
 /overlay/obj/
 **/__pycache__/

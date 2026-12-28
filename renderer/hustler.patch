@@ -1,3 +1,20 @@
+diff --git a/apps/game/src/lib.rs b/apps/game/src/lib.rs
+index bb54ed1c535fdb69e6568699354cd2f8bab6681c..1cbdde694db286c22912fc206676cbb8a7a8909e 100644
+--- a/apps/game/src/lib.rs
++++ b/apps/game/src/lib.rs
+@@ -21,6 +21,12 @@ pub unsafe extern "system" fn hustler_start() {
+     core::arch::naked_asm!("sub rsp, 40", "call {begin}", "add rsp, 40", "jmp rax", begin = sym begin)
+ }
+ 
++/// Optional ViceHook bridge. Called only from the regular game script thread.
++#[unsafe(no_mangle)]
++pub extern "C" fn WraithRoomWeight(weight: f32) {
++    hustler_pc::render::indoor::set(weight);
++}
++
+ extern "system" fn begin() -> usize {
+     /// After how many milliseconds memory given back goes back to Windows, and that a page of it only counts once it is used.
+     const GOES_BACK_AFTER: i32 = 15;
 diff --git a/crates/hustler-pc/build.rs b/crates/hustler-pc/build.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..8508e92264f8f3f447ad6bb336fecf5834acc4bc
@@ -20,10 +37,41 @@ index 0000000000000000000000000000000000000000..8508e92264f8f3f447ad6bb336fecf58
 +    println!("cargo:rerun-if-env-changed=NATIVE_TEST_SDK620");
 +}
 diff --git a/crates/hustler-pc/shaders/guides.hlsl b/crates/hustler-pc/shaders/guides.hlsl
-index 2f5161f9e79720c23e4ae1ff14250937d516bbb4..93fa2667191eba982c3f07aca451c78efba782b4 100644
+index 2f5161f9e79720c23e4ae1ff14250937d516bbb4..b08171a8b829247082d0f3dd74ec90f356779286 100644
 --- a/crates/hustler-pc/shaders/guides.hlsl
 +++ b/crates/hustler-pc/shaders/guides.hlsl
-@@ -62,22 +62,38 @@ float3 towards_the_eye(float3 f0, float rough, float facing) {
+@@ -10,13 +10,20 @@
+ // eye as Larp-Lite 1.5 has it, with Karis's fit for the split sum's second half; no surface as larp-more-better 0.6.3 has it; the distances after
+ // rickestrickster (larp v1.3.0-rr-release), their depths after Golden Hour 0.6.5. By way of `crates/larp-gpu/src/rrdecode.rs` on `prior-base`. All
+ // GPL-3.0-or-later.
+-#define ROOT "RootConstants(num32BitConstants = 20, b0), DescriptorTable(SRV(t0, numDescriptors = 5), UAV(u0, numDescriptors = 4))"
++#ifdef WRAITH_ROOM
++#define ROOT "RootConstants(num32BitConstants = 20, b0), DescriptorTable(SRV(t0, numDescriptors = 5), UAV(u0, numDescriptors = 4), SRV(t5, numDescriptors = 2), UAV(u4, numDescriptors = 1))"
++#else
++#define ROOT "RootConstants(num32BitConstants = 20, b0), DescriptorTable(SRV(t0, numDescriptors = 5), UAV(u0, numDescriptors = 4), SRV(t5, numDescriptors = 1))"
++#endif
+ 
+ cbuffer C : register(b0) {
+     uint width, height;
+-    // Bit 0: there are distances. Bit 1: depth is one at the near plane.
++    // Bit 0: distances. Bit 1: reverse depth. Bit 2: matching ray positions.
+     uint flags;
+     float near_plane, far_plane;
++#ifdef WRAITH_ROOM
++    float room; uint chrome;
++#endif
+     // The eye's axes in the world (it looks along minus `back`); in w, one through the projection's scale of that axis.
+     float4 right;
+     float4 up;
+@@ -28,6 +35,7 @@ Texture2D<float4> reflection_in : register(t2);
+ // Half as wide and high.
+ Texture2D<float4> distances_in : register(t3);
+ Texture2D<float> depth_in : register(t4);
++Texture2D<uint> sample_info : register(t5);
+ RWTexture2D<float4> colour : register(u0);
+ RWTexture2D<float4> direction_roughness : register(u1);
+ RWTexture2D<float4> reflection : register(u2);
+@@ -62,24 +70,58 @@ float3 towards_the_eye(float3 f0, float rough, float facing) {
      return saturate(f0 * ab.x + ab.y);
  }
  
@@ -39,7 +87,25 @@ index 2f5161f9e79720c23e4ae1ff14250937d516bbb4..93fa2667191eba982c3f07aca451c78e
 +void fill_tile(uint2 group, uint2 lane) {
 +    int2 last = max(int2(width, height) / 2 - 1, 0);
 +    int2 q = clamp(first_half(group) + int2(lane) - 2, 0, last);
-+    neighborhood[lane.y * 8 + lane.x] = float2(abs(distances_in[q].x), away(depth_in[q * 2]));
++    // TemporalResolve2 reads bits 24 and 25 of t2.x, a separate texture
++    // from its signed t9.x hit length. The traced pixel varies by texel.
++    uint word = (flags & 4) ? sample_info[q] : 0xffffffffu;
++    int2 base = 2 * q;
++    float z;
++    [branch] if (word != 0xffffffffu) {
++        int2 offset = int2((word >> 24) & 1u, (word >> 25) & 1u);
++        z = away(depth_in[base + offset]);
++    } else {
++        // No sample position. A ray is useful only if its four possible
++        // source pixels agree on the surface. Reject silhouettes and sky.
++        float4 d = float4(depth_in[base], depth_in[base + int2(1,0)],
++                          depth_in[base + int2(0,1)], depth_in[base + int2(1,1)]);
++        float2 lo = min(d.xy, d.zw), hi = max(d.xy, d.zw);
++        float a = away(min(lo.x, lo.y)), b = away(max(hi.x, hi.y));
++        float near_z = min(a, b);
++        z = near_z > 0.0 && abs(a-b) <= max(0.04 * near_z, 0.08) ? (a+b)*0.5 : 0.0;
++    }
++    neighborhood[lane.y * 8 + lane.x] = float2(abs(distances_in[q].x), z);
 +}
 +
  // The harmonic mean of the distances around, without those of what lies nearer or further away.
@@ -50,6 +116,8 @@ index 2f5161f9e79720c23e4ae1ff14250937d516bbb4..93fa2667191eba982c3f07aca451c78e
 +    int2 last = max(int2(width, height) / 2 - 1, 0);
 +    int2 middle = min(int2(at / 2), last) - first_half(group) + 2;
      float own = away(depth_in[at]);
++    // A missing depth cannot identify a reflecting surface.
++    if (!(own > 0.0)) return FAR;
      float apart = max(own * 0.04, 0.08);
      float sum = 0.0, weights = 0.0;
      for (int y = -2; y <= 2; y++) {
@@ -61,16 +129,33 @@ index 2f5161f9e79720c23e4ae1ff14250937d516bbb4..93fa2667191eba982c3f07aca451c78e
 +            float d = tap.x;
              // (Nothing was found, or it is no number.)
              if (!(d > 0.001 && d < 7e4)) continue;
++            // The centre's ray may also belong to another surface.
++            if (!(tap.y > 0.0 && abs(tap.y - own) <= apart)) continue;
              bool other = x != 0 || y != 0;
-             if (other && own > 0.0) {
+-            if (other && own > 0.0) {
 -                float its = away(depth_in[min(q * 2, all)]);
-+                float its = tap.y;
-                 if (its <= 0.0 || abs(its - own) > apart) continue;
-             }
+-                if (its <= 0.0 || abs(its - own) > apart) continue;
+-            }
              float weight = other ? 1.0 / (1.0 + 0.5 * float(x * x + y * y)) : 3.0;
-@@ -89,7 +105,13 @@ float distance_at(uint2 at) {
+             sum += weight / clamp(d, 0.12, FAR);
+             weights += weight;
+@@ -88,8 +130,27 @@ float distance_at(uint2 at) {
+     return sum > 0.0 ? clamp(weights / sum, 0.12, FAR) : FAR;
  }
  
++#ifdef WRAITH_ROOM
++Texture2D<float4> radiance : register(t6);
++RWTexture2D<float4> stable_scene : register(u4);
++float surfaceDepth(int2 p) { return away(depth_in[p]); }
++float surfaceUp(int2 p) { return direction_of(direction_in[p]).z; }
++bool similarMetal(int2 p, float3 n) {
++    float4 t = direction_in[p];
++    float3 m = saturate(reflection_in[p].rgb);
++    return t.r > 0.82 && dot(direction_of(t),n) > 0.98 && max(max(m.r,m.g),m.b) > 0.52;
++}
++#include "spark.hlsli"
++#endif
++
  [RootSignature(ROOT)]
 -[numthreads(8, 8, 1)] void guides(uint3 id : SV_DispatchThreadID) {
 +[numthreads(8, 8, 1)] void guides(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
@@ -83,9 +168,30 @@ index 2f5161f9e79720c23e4ae1ff14250937d516bbb4..93fa2667191eba982c3f07aca451c78e
      uint2 at = id.xy;
      if (at.x >= width || at.y >= height) return;
      float4 c = colour_in[at], t = direction_in[at], s = reflection_in[at];
-@@ -110,5 +132,5 @@ float distance_at(uint2 at) {
+@@ -99,6 +160,9 @@ float distance_at(uint2 at) {
+         direction_roughness[at] = 0.0;
+         reflection[at] = float4(0.0, 0.0, 0.0, 1.0);
+         distances[at] = FAR;
++#ifdef WRAITH_ROOM
++        stable_scene[at] = radiance[at];
++#endif
+         return;
+     }
+     float rough = saturate(1.0 - t.x);
+@@ -108,7 +172,15 @@ float distance_at(uint2 at) {
+     float3 eye = normalize(back.xyz - clip.x * right.w * right.xyz - clip.y * up.w * up.xyz);
+     colour[at] = float4(c.rgb, 1.0);
      direction_roughness[at] = float4(n, rough);
-     reflection[at] = float4(towards_the_eye(1.0 - a * a, rough, saturate(abs(dot(n, eye)))), 1.0);
+-    reflection[at] = float4(towards_the_eye(1.0 - a * a, rough, saturate(abs(dot(n, eye)))), 1.0);
++    float3 spec = towards_the_eye(1.0 - a * a, rough, saturate(abs(dot(n, eye))));
++    reflection[at] = float4(spec, 1.0);
++#ifdef WRAITH_ROOM
++    int2 last = int2(width, height) - 1;
++    float4 light = stabilize(int2(at), last, rough, peakRGB(spec), room);
++    [branch] if (chrome != 0 && rough < 0.15 && peakRGB(1.0 - a * a) > 0.5)
++        light = polish(int2(at), last, n, light);
++    stable_scene[at] = light;
++#endif
      bool known = (flags & 1) != 0 && rough < ROUGH;
 -    distances[at] = known ? lerp(FAR, distance_at(at), saturate((ROUGH - rough) / (ROUGH - SMOOTH))) : FAR;
 +    distances[at] = known ? lerp(FAR, distance_at(at, group.xy), saturate((ROUGH - rough) / (ROUGH - SMOOTH))) : FAR;
@@ -159,6 +265,108 @@ index 5d76ebfb37ab8858af37e08c13842de3b811789c..4c2a4321ad68467f4e5ebc77a1a1df82
 -    sharpened[p] = float4(c / exposed, picture.Load(int3(p, 0)).a);
 +    sharpened[p] = float4(c / exposed, center.a);
  }
+diff --git a/crates/hustler-pc/shaders/spark.hlsli b/crates/hustler-pc/shaders/spark.hlsli
+new file mode 100644
+index 0000000000000000000000000000000000000000..9cd0dd90c7cc1a575fa08ab4933c36e647fd225f
+--- /dev/null
++++ b/crates/hustler-pc/shaders/spark.hlsli
+@@ -0,0 +1,96 @@
++// Limit poorly supported specular spikes in the input to reconstruction.
++// Read a distinct SRV and write a separate UAV. Never sample another lane's output.
++float peakRGB(float3 rgb) {
++    return max(rgb.r, max(rgb.g, rgb.b));
++}
++
++float4 stabilize(int2 at, int2 last, float rough, float spec, float weight) {
++    float4 src = radiance[at];
++    float y = peakRGB(src.rgb);
++    float strength = saturate(weight) * saturate((spec - 0.012) * 64.0)
++                   * saturate((0.66 - rough) * 8.0);
++    if (!(strength > 0.0 && y > 0.0001 && y < 65504.0)) return src;
++    float z = surfaceDepth(at);
++    if (!(z > 0.0)) return src;
++
++    // Diagonals sample the immediate neighbourhood. Axial offsets skip
++    // across a 2x2 half-rate ray footprint. Treat silhouettes as support
++    // for the centre, so bright foreground contours remain intact.
++    static const int2 axis[4] = {int2(2,0), int2(0,2), int2(1,1), int2(1,-1)};
++    float gate = max(0.025 * z, 0.025);
++    float4 a, b;
++    bool continuous = all(at >= 2) && all(at <= last - 2);
++    [unroll] for (uint i = 0; i < 4; ++i) {
++        int2 p = clamp(at + axis[i], int2(0,0), last);
++        int2 q = clamp(at - axis[i], int2(0,0), last);
++        float zp = surfaceDepth(p), zq = surfaceDepth(q);
++        continuous = continuous && zp > 0 && zq > 0 && abs(zp-z) <= gate && abs(zq-z) <= gate;
++        a[i] = zp > 0 && abs(zp - z) <= gate ? peakRGB(radiance[p].rgb) : y;
++        b[i] = zq > 0 && abs(zq - z) <= gate ? peakRGB(radiance[q].rgb) : y;
++    }
++    // Select the second strongest direction. Glossy detail gets a higher
++    // limit and opposing samples protect narrow lines. No averaging of RGB.
++    float4 hi = max(a,b), lo = min(a,b);
++    float2 top = max(hi.xy,hi.zw), next = min(hi.xy,hi.zw);
++    float second = max(min(top.x,top.y),max(next.x,next.y));
++    float lineSupport = max(max(lo.x,lo.y),max(lo.z,lo.w));
++    float roughMix = saturate((rough - 0.08) * 4.0);
++    float base = max(second, lineSupport);
++    float ceiling = max(0.0001, base * lerp(2.0,1.25,roughMix));
++    // A dark sample with a different normal can survive the repeating
++    // coverage mask on a reflective floor. Restrict repair to a flat,
++    // continuous horizontal surface with a repeated same-parity deficit.
++    // A line, a dark tile, a lone dot or a silhouette fails this test.
++    if (continuous && rough > 0.26 && rough < 0.59 && y < 0.48 * base && surfaceUp(at) < 0.94) {
++        float4 low = min(a,b);
++        float otherPit = min(min(low.x,low.y),min(low.z,low.w));
++        if (otherPit < 0.48 * base) {
++            static const int2 plus[4] = {int2(1,0),int2(-1,0),int2(0,1),int2(0,-1)};
++            float3 mean = 0;
++            float bottom = 65504, topY = 0, flat = 1, gap = 0;
++            [unroll] for (uint j=0; j<4; ++j) {
++                int2 q = clamp(at+plus[j],int2(0,0),last);
++                flat = min(flat, surfaceUp(q));
++                gap = max(gap, abs(surfaceDepth(q)-z));
++                float3 c = radiance[q].rgb;
++                mean += c * 0.25;
++                bottom = min(bottom, peakRGB(c));
++                topY = max(topY, peakRGB(c));
++            }
++            if (flat > 0.96 && gap < z*0.015 && y < 0.48*bottom && topY < 1.5*bottom && otherPit < 0.52*bottom)
++                return float4(lerp(src.rgb,mean,0.90*strength),src.a);
++        }
++    }
++    float gain = min(1.0, ceiling / y);
++    return float4(src.rgb * lerp(1.0,gain,strength), src.a);
++}
++
++// A smooth metal surface can show widely varying chroma even where its
++// reflected brightness is stable. Work in unit-luminance RGB, reject edges,
++// and give the centre pixel its own luminance and alpha back unchanged.
++float4 polish(int2 at, int2 last, float3 n, float4 src) {
++    const float3 lum = float3(0.2126, 0.7152, 0.0722);
++    float y = dot(src.rgb,lum);
++    float z = surfaceDepth(at);
++    if (!(y > 0.00001 && z > 0.0 && y < 16000.0) || any(src.rgb < 0.0)) return src;
++    float3 sum = 0;
++    float count = 0;
++    static const int2 offsets[8] = {
++        int2(-1,0), int2(1,0), int2(0,-1), int2(0,1),
++        int2(-1,-1), int2(1,1), int2(1,-1), int2(-1,1)
++    };
++    [unroll] for (uint k=0; k<8; ++k) {
++        int2 q = clamp(at+offsets[k],int2(0,0),last);
++        float3 c = radiance[q].rgb;
++        float v = dot(c,lum);
++        bool same = v > y * 0.55 && v < y * 1.82 && all(c >= 0.0)
++                 && abs(surfaceDepth(q)-z) < 0.01*z && similarMetal(q,n);
++        if (same) {
++            sum += c * (y / v);
++            count += 1;
++        }
++    }
++    if (count < 4.0) return src;
++    float3 result = lerp(src.rgb,sum / count,0.74);
++    return float4(all(result < 65504.0) ? result : src.rgb,src.a);
++}
 diff --git a/crates/hustler-pc/src/lib.rs b/crates/hustler-pc/src/lib.rs
 index 90705df8c20ca73897bfa9da576d9823d010baff..9a62f829f26eb6fa8d74d2827633e828fbefe03e 100644
 --- a/crates/hustler-pc/src/lib.rs
@@ -171,6 +379,109 @@ index 90705df8c20ca73897bfa9da576d9823d010baff..9a62f829f26eb6fa8d74d2827633e828
 +#[cfg(all(test, target_os = "windows"))]
 +#[path = "../../../apps/larp/src/agility.rs"]
 +mod test_agility;
+diff --git a/crates/hustler-pc/src/panels/figures.rs b/crates/hustler-pc/src/panels/figures.rs
+index 7365062f377af0654cbbffd266be4a62be4fd8a5..11bef1d573a8832168604ce7bc609a2d4defaf5b 100644
+--- a/crates/hustler-pc/src/panels/figures.rs
++++ b/crates/hustler-pc/src/panels/figures.rs
+@@ -78,13 +78,19 @@ impl Figures {
+         if all { self.whole(language) } else { self.short() }
+     }
+ 
++    // Count only pictures that were actually presented. Never multiply by the requested mode.
++    fn headline(&self) -> String {
++        self.shown.filter(|v| v.is_finite() && *v > 0.0)
++            .map_or_else(|| rate(self.frame), |v| format!("{v:.0} fps"))
++    }
++
+     fn short(&self) -> Page {
+         let mut p = Page::wide(19.0);
+         let y = p.more(2.2);
+         // (Room for a rate of four digits: a panel that goes wide and narrow with them would not stand still.)
+-        p.words([0.8, y], [6.0, 2.2], rate(self.frame), How::of(TEXT).em(1.35).bold());
++        p.words([0.8, y], [6.0, 2.2], self.headline(), How::of(TEXT).em(1.35).bold());
+         p.words([6.9, y], [5.1, 2.2], time(self.frame), How::of(QUIET).at(Side::Right));
+-        p.words([12.1, y], [6.1, 2.2], format!("1% {}", rate(self.slow.map(|s| s[0]))), How::of(VALUE).at(Side::Right));
++        p.words([12.1, y], [6.1, 2.2], format!("1% {}", time(self.slow.map(|s| s[0]))), How::of(VALUE).at(Side::Right));
+         p
+     }
+ 
+@@ -98,7 +104,7 @@ impl Figures {
+         let mut p = Page::wide(WIDTH);
+         p.more(0.35);
+         let y = p.more(2.6);
+-        p.words([MARGIN, y], [INSIDE, 2.6], rate(self.frame), How::of(TEXT).em(1.9).bold());
++        p.words([MARGIN, y], [INSIDE, 2.6], self.headline(), How::of(TEXT).em(1.9).bold());
+         p.words([MARGIN, y], [INSIDE, 2.6], time(self.frame), How::of(QUIET).em(1.2).at(Side::Right));
+         // The lines are sixty frames a second and thirty.
+         let y = p.more(3.6);
+@@ -115,15 +121,12 @@ impl Figures {
+             p.fill([MARGIN, y], [INSIDE, 0.25], LINE);
+             p.fill([MARGIN, y], [INSIDE * part.clamp(0.0, 1.0), 0.25], colour);
+         };
+-        if let Some(shown) = self.shown {
+-            line(&mut p, word("figures.shown"), format!("{shown:.0} fps"), TEXT);
+-        }
+         if self.latency.is_some() {
+             line(&mut p, word("figures.latency"), time(self.latency), TEXT);
+         }
+         if let Some([hundredth, thousandth, longest]) = self.slow {
+             for (what, t) in [("figures.slowest_hundredth", hundredth), ("figures.slowest_thousandth", thousandth), ("figures.longest", longest)] {
+-                line(&mut p, word(what), format!("{}   {}", rate(Some(t)), time(Some(t))), pace(t));
++                line(&mut p, word(what), time(Some(t)), pace(t));
+             }
+         }
+         if self.card.is_some() || self.card_memory.is_some() {
+@@ -215,7 +218,7 @@ mod tests {
+     fn only_what_is_known_has_a_line() {
+         let mut f = Figures::of_frames(&[20.0; 100]);
+         let short = f.page(false, "en");
+-        assert_eq!(short.text(), ["50 fps", "20.0 ms", "1% 50 fps"]);
++        assert_eq!(short.text(), ["50 fps", "20.0 ms", "1% 20.0 ms"]);
+         let few = f.page(true, "en");
+         assert!(!few.text().iter().any(|t| t.contains("card") || t.contains("memory")), "{:?}", few.text());
+         f.card = Some(97.4);
+@@ -223,7 +226,17 @@ mod tests {
+         f.processor = Some([41.6, 55.0]);
+         f.memory = Some([13 << 30, 512 << 20]);
+         f.waiting = 12;
++        for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY] {
++            f.shown = Some(invalid);
++            assert_eq!(f.headline(), "50 fps");
++        }
+         f.shown = Some(99.6);
++        for all in [true, false] {
++            let page = f.page(all, "en");
++            let text = page.text();
++            assert_eq!(text[0], "100 fps");
++            assert_eq!(text.iter().filter(|s| s.ends_with(" fps")).count(), 1);
++        }
+         f.latency = Some(38.44);
+         let all = f.page(true, "en");
+         for said in ["97%", "11.0 GB of 10.0 GB", "game 42%   all 55%", "game 13.0 GB   free 0.5 GB", "12", "100 fps", "38.4 ms"] {
+@@ -233,7 +246,7 @@ mod tests {
+         let colour = |of: &str| all.marks.iter().find_map(|m| if let Mark::Words { text, how, .. } = m { (text == of).then_some(how.colour) } else { None });
+         assert_eq!((colour("11.0 GB of 10.0 GB"), colour("game 13.0 GB   free 0.5 GB")), (Some(BAD), Some(WARN)));
+         // Without a frame there are no numbers, and nothing is divided by nought.
+-        assert_eq!(Figures::default().page(false, "en").text(), ["- fps", "- ms", "1% - fps"]);
++        assert_eq!(Figures::default().page(false, "en").text(), ["- fps", "- ms", "1% - ms"]);
+         Figures::default().page(true, "en");
+     }
+ 
+@@ -244,10 +257,10 @@ mod tests {
+             let page = f.page(true, language);
+             said.iter().for_each(|s| assert!(page.text().contains(s), "{language}, {s}: {:?}", page.text()));
+         };
+-        says("en", &["50 fps", "20.0 ms", "slowest 0.1%", "with generated ones", "input to finished picture", "graphics card", "11.0 GB of 10.0 GB", "game 42%   all 55%"]);
+-        says("de", &["50 fps", "20.0 ms", "langsamste 0,1 %", "mit erzeugten Bildern", "Eingabe bis fertiges Bild", "Grafikkarte", "11.0 GB von 10.0 GB", "Spiel 42%   gesamt 55%"]);
+-        says("fr", &["50 fps", "20.0 ms", "carte graphique", "11.0 Go sur 10.0 Go"]);
+-        says("ja", &["50 fps", "20.0 ms", "ビデオメモリ", "11.0 GB / 10.0 GB"]);
++        says("en", &["1234 fps", "20.0 ms", "slowest 0.1%", "input to finished picture", "graphics card", "11.0 GB of 10.0 GB", "game 42%   all 55%"]);
++        says("de", &["1234 fps", "20.0 ms", "langsamste 0,1 %", "Eingabe bis fertiges Bild", "Grafikkarte", "11.0 GB von 10.0 GB", "Spiel 42%   gesamt 55%"]);
++        says("fr", &["1234 fps", "20.0 ms", "carte graphique", "11.0 Go sur 10.0 Go"]);
++        says("ja", &["1234 fps", "20.0 ms", "ビデオメモリ", "11.0 GB / 10.0 GB"]);
+         // Every line there can be has its words: a key that is in no language would stand there itself, and none stays English.
+         let english = f.page(true, "en");
+         for (language, _) in i18n::languages() {
 diff --git a/crates/hustler-pc/src/panels/launcher.rs b/crates/hustler-pc/src/panels/launcher.rs
 index 4ddf66fd939d2bfffd76cb480a25f648cdcd468f..acfcb986aed3940ccf5287c9b36f75ce0f5ada18 100644
 --- a/crates/hustler-pc/src/panels/launcher.rs
@@ -183,6 +494,94 @@ index 4ddf66fd939d2bfffd76cb480a25f648cdcd468f..acfcb986aed3940ccf5287c9b36f75ce
      fn the_launchers_presets_are_all_known() {
          let all = rows::tests::untouched();
          for (name, text) in [
+diff --git a/crates/hustler-pc/src/panels/load.rs b/crates/hustler-pc/src/panels/load.rs
+index 4eba2f016be9e6ac1b008832f07fe0b6b274e5d0..2deb79893eed60f4090c0721b005d23e90fb4104 100644
+--- a/crates/hustler-pc/src/panels/load.rs
++++ b/crates/hustler-pc/src/panels/load.rs
+@@ -49,36 +49,46 @@ pub(super) struct Load {
+ 
+ /// How many pictures the window showed a second between two looks, if some of them were made between the game's.
+ fn a_second(before: [u64; 2], now: [u64; 2], time: Duration) -> Option<f32> {
+-    (now[1] > before[1]).then(|| now[0].saturating_sub(before[0]) as f32 / time.as_secs_f32())
++    let total = now[0].checked_sub(before[0])?;
++    let generated = now[1].checked_sub(before[1])?;
++    // Reject stale windows after a pause and inconsistent counter snapshots.
++    if time.is_zero() || time > Duration::from_secs(3) || generated == 0 || generated >= total {
++        return None;
++    }
++    Some(total as f32 / time.as_secs_f32())
+ }
+ 
+ impl Load {
+     /// Shorter than this the counts of time say little.
+     const OVER: Duration = Duration::from_millis(900);
+ 
++    /// Count successful presents in both layouts. Compact mode skips the hardware probes.
++    pub(super) fn pictures(&mut self, figures: &mut Figures, now: Instant) {
++        let pictures = render::between::shown();
++        match self.pictures {
++            Some((since, before)) if now.saturating_duration_since(since) >= Self::OVER => {
++                self.shown = a_second(before, pictures, now.saturating_duration_since(since));
++                self.pictures = Some((now, pictures));
++            }
++            None => self.pictures = Some((now, pictures)),
++            _ => {}
++        }
++        figures.shown = self.shown;
++    }
++
+     /// Puts it all into the figures.
+     pub(super) fn fill(&mut self, figures: &mut Figures, now: Instant) {
+         match self.spent {
+             Some((since, before)) if now.saturating_duration_since(since) >= Self::OVER => {
+                 if let Some(spent) = Spent::now() {
+                     self.processor = spent.since(before);
++                    self.latency = render::reflex::latency();
+                     self.spent = Some((now, spent));
+                 }
+             }
+             None => self.spent = Spent::now().map(|spent| (now, spent)),
+             _ => {}
+         }
+-        let pictures = render::between::shown();
+-        match self.pictures {
+-            Some((since, before)) if now.saturating_duration_since(since) >= Self::OVER => {
+-                self.shown = a_second(before, pictures, now.saturating_duration_since(since));
+-                self.pictures = Some((now, pictures));
+-                self.latency = render::reflex::latency();
+-            }
+-            None => self.pictures = Some((now, pictures)),
+-            _ => {}
+-        }
+-        figures.shown = self.shown;
+         figures.latency = self.latency;
+         figures.processor = self.processor;
+         figures.memory = memory();
+@@ -121,6 +131,12 @@ mod tests {
+     fn pictures_between_the_games_are_counted_with_them() {
+         let two = Duration::from_secs(2);
+         assert_eq!(a_second([1000, 300], [1240, 420], two), Some(120.0));
++        assert_eq!(a_second([1, 0], [86, 25], Duration::from_secs(1)), Some(85.0));
++        assert_eq!(a_second([1, 0], [121, 90], Duration::from_secs(1)), Some(120.0));
++        assert_eq!(a_second([1, 0], [121, 90], Duration::ZERO), None);
++        assert_eq!(a_second([1, 0], [121, 90], Duration::from_secs(4)), None);
++        assert_eq!(a_second([1000, 5], [1, 6], two), None);
++        assert_eq!(a_second([1000, 5], [1010, 25], two), None);
+         // None between: how fast the game runs is said already.
+         assert_eq!(a_second([1000, 300], [1120, 300], two), None);
+     }
+diff --git a/crates/hustler-pc/src/panels/mod.rs b/crates/hustler-pc/src/panels/mod.rs
+index 9143518e530d86d8648e044333312b9834aa4397..97b729f246a32d52d824fbdf14ab5ddca58d7b22 100644
+--- a/crates/hustler-pc/src/panels/mod.rs
++++ b/crates/hustler-pc/src/panels/mod.rs
+@@ -464,6 +464,7 @@ impl Panels {
+             let all = figures == 2;
+             let load = self.load.get_or_insert_with(Load::default);
+             let mut numbers = Figures::of_frames(&render::frames::last_minute());
++            load.pictures(&mut numbers, now);
+             if all {
+                 load.fill(&mut numbers, now);
+             }
 diff --git a/crates/hustler-pc/src/panels/rows.rs b/crates/hustler-pc/src/panels/rows.rs
 index 4627a1ae05e2b3230929ce532c07ccc139895ad9..cab1044df8b171c73c334623b05461fae9df57f7 100644
 --- a/crates/hustler-pc/src/panels/rows.rs
@@ -237,10 +636,10 @@ index a6f13258f37f1fcd7bbcef645055b9f6841ee619..d426e65709653ede1a64ee8d8b8ea347
              made
          }
 diff --git a/crates/hustler-pc/src/render/clock.rs b/crates/hustler-pc/src/render/clock.rs
-index 6ff68c917bbdff6a71d8b7864a83d6c106e88dfc..5f61496b244e6dc97f55d8c29b6bf3f0ad6b7797 100644
+index 6ff68c917bbdff6a71d8b7864a83d6c106e88dfc..eb0afcf687de807b2886be22552a58813dd14cd8 100644
 --- a/crates/hustler-pc/src/render/clock.rs
 +++ b/crates/hustler-pc/src/render/clock.rs
-@@ -38,6 +38,55 @@ pub(crate) const CLEARS: u64 = 3;
+@@ -38,6 +38,59 @@ pub(crate) const CLEARS: u64 = 3;
  pub(crate) const ASIDE: u64 = 4;
  pub(crate) const STRUCTURES: u64 = 5;
  pub(crate) const UPSCALER: u64 = 6;
@@ -269,6 +668,10 @@ index 6ff68c917bbdff6a71d8b7864a83d6c106e88dfc..5f61496b244e6dc97f55d8c29b6bf3f0
 +}
 +
 +impl<'a> Stages<'a> {
++    pub(super) fn readbacks(&mut self) -> Option<&mut Vec<super::returns::Delivery>> {
++        self.open.as_deref_mut().map(|open| &mut open.back)
++    }
++
 +    #[inline]
 +    pub(crate) fn on(open: Option<&'a mut Open>) -> Self {
 +        Self { clock: running(), open }
@@ -296,10 +699,27 @@ index 6ff68c917bbdff6a71d8b7864a83d6c106e88dfc..5f61496b244e6dc97f55d8c29b6bf3f0
  
  pub(crate) struct Clock {
      heap: ID3D12QueryHeap,
-@@ -255,6 +304,15 @@ impl Clock {
+@@ -255,6 +308,32 @@ impl Clock {
              }
              text.push(';');
          }
++        // Reflection dispatches can be far below the top-N cutoff. These are
++        // per-queue subsets, not extra time to add to the frame.
++        for (label, hash) in [
++            ("spatial_std", "cs=63381c3250b287fa"), ("spatial", "cs=ff6fdf23ce0b9048"),
++            ("opaque", "cs=71883e40620a567a"), ("alpha", "cs=34992f2b65a789a5"),
++            ("miss", "cs=06bb6e728c7c99bf"), ("glass_sky", "cs=b7953a05b189dfc1"),
++            ("fallback", "cs=40bc5fd052acfdf4"), ("fallback_bvh", "cs=f8f712930c606707"),
++            ("fallback_voxels", "cs=294e7cdd91ebd1f1"),
++        ] {
++            for (kind, description) in names.iter().filter(|(_, v)| v.starts_with(hash)) {
++                for queue in 0..s.queues.len() {
++                    if let Some(&(ticks, count)) = s.kinds.get(&(queue, *kind)) {
++                        text.push_str(&format!(" reflection[{queue},{label}]={:.5}ms/{count} ({description});",ms(ticks)));
++                    }
++                }
++            }
++        }
 +        // Include even tiny stages below the general report's top-N cutoff.
 +        // These are subsets of graphics work, never additional elapsed time.
 +        if s.kinds.contains_key(&(0, UPSCALER)) {
@@ -312,7 +732,7 @@ index 6ff68c917bbdff6a71d8b7864a83d6c106e88dfc..5f61496b244e6dc97f55d8c29b6bf3f0
          text
      }
  }
-@@ -336,6 +394,32 @@ mod tests {
+@@ -336,6 +415,32 @@ mod tests {
      use super::*;
      use windows::core::Interface;
  
@@ -345,6 +765,240 @@ index 6ff68c917bbdff6a71d8b7864a83d6c106e88dfc..5f61496b244e6dc97f55d8c29b6bf3f0
      #[test]
      fn names_go_into_a_list_in_place_of_timestamps() {
          let Some(gpu) = Gpu::get() else { return };
+diff --git a/crates/hustler-pc/src/render/comparison.rs b/crates/hustler-pc/src/render/comparison.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2e95999c11143f1d64c08d08ef4806bef396318e
+--- /dev/null
++++ b/crates/hustler-pc/src/render/comparison.rs
+@@ -0,0 +1,228 @@
++//! Opt-in, single-picture diagnostic. No GPU wait and no per-picture allocation.
++//! Source and guides are at Home. The two other copies briefly leave Written.
++//! The ordinary copy fence owns the readback even if reconstruction later fails.
++use super::{
++    clock::Stages,
++    layouts,
++    returns::{Delivery, Room, To},
++    textures::Tex,
++};
++use std::{
++    fs,
++    path::PathBuf,
++    sync::{
++        Arc, OnceLock,
++        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*},
++    },
++};
++use windows::Win32::Graphics::Direct3D12::*;
++
++static REQUEST: AtomicBool = AtomicBool::new(false);
++static BUSY: AtomicBool = AtomicBool::new(false);
++static POLL: AtomicU64 = AtomicU64::new(0);
++static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
++const NAMES: [&str; 6] = ["scene", "rr", "nr", "normal", "specular", "input"];
++
++pub(super) fn request() {
++    REQUEST.store(true, Release);
++}
++
++#[derive(Clone, Copy)]
++struct Plane {
++    at: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
++    size: [u32; 2],
++}
++pub(crate) struct Record {
++    folder: PathBuf,
++    planes: [Plane; 6],
++    number: (u64, u64),
++    jitter: [f32; 2],
++    exposure: f32,
++    status: AtomicU8,
++}
++impl Drop for Record {
++    fn drop(&mut self) {
++        BUSY.store(false, Release);
++    }
++}
++
++pub(crate) struct Shot {
++    record: Arc<Record>,
++    buffer: ID3D12Resource,
++}
++
++#[allow(clippy::too_many_arguments)]
++pub(crate) fn begin(
++    list: &ID3D12GraphicsCommandList7,
++    stages: &mut Stages<'_>,
++    textures: [&Tex; 5],
++    drawn: [u32; 2],
++    output: [u32; 2],
++    number: (u64, u64),
++    jitter: [f32; 2],
++    exposure: f32,
++) -> Option<Shot> {
++    let root = ROOT
++        .get_or_init(|| std::env::var_os("WRAITH_TRACE_DIR").map(PathBuf::from))
++        .as_ref()?;
++    if BUSY.load(Acquire) {
++        return None;
++    }
++    let count = POLL.fetch_add(1, Relaxed);
++    if !REQUEST.swap(false, AcqRel) {
++        if count < 90 || !count.is_multiple_of(24) {
++            return None;
++        }
++        let trigger = root.join("request");
++        if !trigger.is_file() || fs::remove_file(trigger).is_err() {
++            return None;
++        }
++    }
++    let back = stages.readbacks()?;
++    let device = super::device()?;
++    if BUSY.swap(true, AcqRel) {
++        return None;
++    }
++    let [colour, out, normal, specular, input] = textures;
++    let folder = root.join(format!("{}-{count:09}", std::process::id()));
++    let mut rec = Record {
++        folder,
++        planes: [Plane {
++            at: Default::default(),
++            size: [0; 2],
++        }; 6],
++        number,
++        jitter,
++        exposure,
++        status: AtomicU8::new(0),
++    };
++    let mut len = 0u64;
++    for (plane, (tex, size)) in rec
++        .planes
++        .iter_mut()
++        .zip([(colour, drawn), (out, output), (out, output), (normal, drawn), (specular, drawn), (input, drawn)])
++    {
++        // SAFETY: the current list owns live 2D colour textures.
++        let desc = unsafe { tex.resource.GetDesc() };
++        if !matches!(desc.Format.0, 9 | 10)
++            || desc.SampleDesc.Count != 1
++            || desc.Width < u64::from(size[0])
++            || desc.Height < size[1]
++            || size.contains(&0)
++            || desc.Width > 8192
++            || desc.Height > 8192
++        {
++            tracing::warn!("stage capture skipped: unsupported format or extent {:?}", desc.Format);
++            return None;
++        }
++        let mut bytes = 0;
++        // SAFETY: footprint for one valid subresource.
++        unsafe { device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut plane.at), None, None, Some(&mut bytes)) };
++        if bytes == 0 || bytes > 256 << 20 || plane.at.Footprint.RowPitch < size[0] * 8 {
++            return None;
++        }
++        plane.at.Offset = len;
++        plane.size = size;
++        len = (len + bytes).next_multiple_of(512);
++    }
++    if len > 256 << 20 {
++        tracing::warn!("stage capture exceeds the readback limit");
++        return None;
++    }
++    let room = Room::dedicated(device, len)
++        .map_err(|why| tracing::warn!("stage capture: {why}"))
++        .ok()?;
++    let shot = Shot {
++        record: Arc::new(rec),
++        buffer: room.buffer().clone(),
++    };
++    back.push(Delivery::new(room, To::Comparison(shot.record.clone())));
++    shot.copy(list, 0, colour);
++    shot.copy(list, 3, normal);
++    shot.copy(list, 4, specular);
++    shot.copy(list, 5, input);
++    Some(shot)
++}
++impl Shot {
++    fn copy(&self, list: &ID3D12GraphicsCommandList7, n: usize, tex: &Tex) {
++        let Plane { at, size: [right, bottom] } = self.record.planes[n];
++        let area = D3D12_BOX {
++            left: 0,
++            top: 0,
++            front: 0,
++            right,
++            bottom,
++            back: 1,
++        };
++        // SAFETY: resources are borrowed during recording and retained by the list and Delivery until it retires.
++        unsafe {
++            let src = D3D12_TEXTURE_COPY_LOCATION {
++                pResource: std::mem::transmute_copy(&tex.resource),
++                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
++            };
++            let dst = D3D12_TEXTURE_COPY_LOCATION {
++                pResource: std::mem::transmute_copy(&self.buffer),
++                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
++                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: at },
++            };
++            list.CopyTextureRegion(&dst, 0, 0, 0, &src, Some(&area));
++        }
++    }
++    pub(crate) fn after_rr(&self, list: &ID3D12GraphicsCommandList7, out: &Tex) {
++        layouts::read_written(list, out, || self.copy(list, 1, out));
++    }
++    pub(crate) fn after_nr(self, list: &ID3D12GraphicsCommandList7, out: &Tex, history: bool, nr: bool) {
++        layouts::read_written(list, out, || self.copy(list, 2, out));
++        self.record.status.store(1 + 2 * u8::from(history) + 4 * u8::from(nr), Release);
++    }
++}
++
++fn write(rec: &Record, data: &[u8], status: u8) -> std::io::Result<()> {
++    use std::io::Write;
++    fs::create_dir(&rec.folder)?;
++    for (name, plane) in NAMES.iter().zip(rec.planes) {
++        let mut out = std::io::BufWriter::with_capacity(256 * 1024, fs::File::create(rec.folder.join(format!("{name}.rgba16f")))?);
++        for y in 0..plane.size[1] as usize {
++            let at = plane.at.Offset as usize + y * plane.at.Footprint.RowPitch as usize;
++            let row = data
++                .get(at..at + plane.size[0] as usize * 8)
++                .ok_or(std::io::ErrorKind::UnexpectedEof)?;
++            out.write_all(row)?;
++        }
++        out.flush()?;
++    }
++    let text = format!(
++        "{{\"context\":{},\"frame\":{},\"input\":{:?},\"output\":{:?},\"jitter\":{:?},\"exposure\":{},\"history\":{},\"nr\":{}}}",
++        rec.number.0,
++        rec.number.1,
++        rec.planes[0].size,
++        rec.planes[1].size,
++        rec.jitter,
++        rec.exposure,
++        status & 2 != 0,
++        status & 4 != 0
++    );
++    fs::write(rec.folder.join("pending.json"), text)?;
++    fs::rename(rec.folder.join("pending.json"), rec.folder.join("frame.json"))
++}
++
++/// # Safety
++/// Only called after the list's copy fence is complete.
++pub(super) unsafe fn finish(rec: Arc<Record>, room: Room) {
++    let status = rec.status.load(Acquire);
++    if status == 0 {
++        tracing::warn!("stage capture abandoned: no completed RR pass");
++        return;
++    }
++    let task = std::thread::Builder::new().name("stage-readback".into()).spawn(move || {
++        // SAFETY: copy fence complete and the worker owns the allocation.
++        match write(&rec, unsafe { room.bytes() }, status) {
++            Ok(()) => tracing::info!("stage capture ready: {}", rec.folder.display()),
++            Err(e) => tracing::warn!("stage capture failed: {e}"),
++        }
++    });
++    if let Err(e) = task {
++        tracing::warn!("stage capture worker: {e}");
++    }
++}
 diff --git a/crates/hustler-pc/src/render/entries.rs b/crates/hustler-pc/src/render/entries.rs
 index b14054d443fd0449dbdae4d486dc06380397d78d..989cc84fd637811cebf3f7d2fdf07973bef9267c 100644
 --- a/crates/hustler-pc/src/render/entries.rs
@@ -410,6 +1064,170 @@ index 7c4686cba601ecdee3bbda288171a95819e63cd4..a4c63da304f0d4e34ec67b675e336e7d
          crate::session::figures(&mut times, past.gone, past.draws, memory);
      }
  }
+diff --git a/crates/hustler-pc/src/render/guides.rs b/crates/hustler-pc/src/render/guides.rs
+index 9d7263ba61a45e5b8c696441fa08e9326807030e..87b34a7a3cd8e81c48ca7b6c3410dff47b0c5b89 100644
+--- a/crates/hustler-pc/src/render/guides.rs
++++ b/crates/hustler-pc/src/render/guides.rs
+@@ -12,11 +12,13 @@ use super::textures::{Shape, Tex, UNORDERED, as_desc};
+ use crate::d3d::err;
+ use crate::engine::camera::View;
+ 
++const ROOM_CODE: &[u8] = include_bytes!("../../shaders/guides_room.dxil");
+ const CODE: &[u8] = include_bytes!("../../shaders/guides.dxil");
+ /// A side of the square that one group of the program makes.
+ const GROUP: u32 = 8;
+ /// What it reads, and what it writes.
+-const READ: usize = 5;
++// Keep the original five SRVs and four UAVs at their offsets. t5 follows u3.
++const READ: usize = 6;
+ const WRITTEN: usize = 4;
+ /// The formats of the latter: colour, direction with roughness, reflection, distance.
+ const FORMATS: [u32; WRITTEN] = [10, 10, 10, 54];
+@@ -53,7 +55,7 @@ impl Program {
+ 
+ /// The views of one set of pictures. They are never written over.
+ struct Heap {
+-    of: [u32; READ + 1],
++    of: [u32; READ + 3],
+     srgb: bool,
+     heap: ID3D12DescriptorHeap,
+     used: Instant,
+@@ -64,6 +66,7 @@ unsafe impl Send for Heap {}
+ 
+ /// What was made: textures of ours, at home from here on in the list and in those behind it, until some frames after this is used last.
+ pub(crate) struct Made {
++    pub(crate) stable: Option<Arc<Tex>>,
+     pub(crate) colour: Arc<Tex>,
+     /// With the roughness in alpha.
+     pub(crate) direction: Arc<Tex>,
+@@ -74,6 +77,8 @@ pub(crate) struct Made {
+ 
+ #[derive(Default)]
+ pub(super) struct Guides {
++    indoor: Option<Result<Program, String>>,
++    stable: Option<Arc<Tex>>,
+     program: Option<Result<Program, String>>,
+     made: Option<([u32; 2], [Arc<Tex>; WRITTEN])>,
+     heaps: Vec<Heap>,
+@@ -110,13 +115,48 @@ impl Guides {
+     ///
+     /// # Safety
+     /// As there.
+-    pub(super) unsafe fn record(&mut self, r: &Renderer, list: &ID3D12GraphicsCommandList7, shown: &Shown, depth: &Tex, drawn: [u32; 2], view: &View) -> Result<Made, String> {
++    #[allow(clippy::too_many_arguments)]
++    pub(super) unsafe fn record(&mut self, r: &Renderer, list: &ID3D12GraphicsCommandList7, shown: &Shown, depth: &Tex, scene: Option<&Tex>, drawn: [u32; 2], view: &View) -> Result<Made, String> {
+         let these = self.pictures(r, drawn)?;
+-        let heap = self.heap(&r.device, shown, depth, &these)?;
+-        let program = self.program.get_or_insert_with(|| Program::new(&r.device, CODE, "Ray Reconstruction's guides")).as_ref().map_err(|why| why.clone())?;
+-        let words = constants(drawn, shown.distances.is_some(), view);
++        let weight = super::indoor::word();
++        static CHROME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        let chrome = *CHROME.get_or_init(|| std::env::var("WRAITH_CHROME").is_ok_and(|v| v == "1"));
++        // Keep the original program and descriptor layout unless a correction is active.
++        let active = scene.filter(|t| (weight != 0 || chrome) && matches!(t.title.format, 9 | 10));
++        let extra = active.and_then(|tex| {
++            let ready = self.indoor.get_or_insert_with(|| {
++                let result = Program::new(&r.device, ROOM_CODE, "indoor reflection input");
++                match &result {
++                    Ok(_) => tracing::info!("WRAITH: reflection input pipeline ready, chrome={chrome}"),
++                    Err(why) => tracing::warn!("WRAITH: unchanged reflection input: {why}"),
++                }
++                result
++            });
++            if ready.is_err() { return None; }
++            if self.stable.is_none() {
++                let shape = Shape { dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32, width: drawn[0].into(),
++                    height: drawn[1], depth: 1, mips: 1, format: 10, samples: 1, flags: UNORDERED };
++                self.stable = r.textures.make(shape).ok().map(Arc::new);
++            }
++            self.stable.clone().map(|target| (tex, target))
++        });
++        let paired = extra.as_ref().map(|(src, dst)| (*src, dst.as_ref()));
++        let (heap, stable) = match self.heap(&r.device, shown, depth, &these, paired) {
++            Ok(heap) => (heap, extra.map(|(_, dst)| dst)),
++            Err(_) if paired.is_some() => (self.heap(&r.device, shown, depth, &these, None)?, None),
++            Err(why) => return Err(why),
++        };
++        let program = if stable.is_some() {
++            self.indoor.as_ref().expect("checked program")
++        } else {
++            self.program.get_or_insert_with(|| Program::new(&r.device, CODE, "Ray Reconstruction's guides"))
++        }.as_ref().map_err(|why| why.clone())?;
++        let mut words = constants(drawn, shown.distances.is_some(), view);
++        words[5] = weight;
++        words[6] = u32::from(chrome);
++        words[2] |= u32::from(shown.positions.is_some()) << 2;
+         let [colour, direction, reflection, distances] = &these;
+-        layouts::written(list, [colour, direction, reflection, distances], || {
++        let submit = || {
+             // SAFETY: by contract; objects of ours that stay until the card is through with the list.
+             unsafe {
+                 list.SetDescriptorHeaps(&[Some(heap.clone())]);
+@@ -126,9 +166,14 @@ impl Guides {
+                 list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
+                 list.Dispatch(drawn[0].div_ceil(GROUP), drawn[1].div_ceil(GROUP), 1);
+             }
+-        });
++        };
++        if let Some(t) = &stable {
++            layouts::written(list, [colour, direction, reflection, distances, t], submit);
++        } else {
++            layouts::written(list, [colour, direction, reflection, distances], submit);
++        }
+         let [colour, direction, reflection, distances] = these;
+-        Ok(Made { colour, direction, reflection, distances: shown.distances.is_some().then_some(distances) })
++        Ok(Made { stable, colour, direction, reflection, distances: shown.distances.is_some().then_some(distances) })
+     }
+ 
+     /// Those that are written, for a size.
+@@ -149,22 +194,25 @@ impl Guides {
+     }
+ 
+     fn give_back(&mut self, r: &Renderer) {
++        if let Some(t) = self.stable.take() { r.textures.give_back(t); }
+         self.made.take().into_iter().flat_map(|(_, these)| these).for_each(|t| r.textures.give_back(t));
+     }
+ 
+     /// The heap with the views of all of them.
+-    fn heap(&mut self, device: &ID3D12Device, shown: &Shown, depth: &Tex, made: &[Arc<Tex>; WRITTEN]) -> Result<ID3D12DescriptorHeap, String> {
++    fn heap(&mut self, device: &ID3D12Device, shown: &Shown, depth: &Tex, made: &[Arc<Tex>; WRITTEN], paired: Option<(&Tex, &Tex)>) -> Result<ID3D12DescriptorHeap, String> {
+         let [colour, direction, reflection] = shown.engines();
+         let distances = shown.distances.as_deref();
+         // (The numbers of textures are given out once. Those that are written are all made together.)
+-        let of = [colour.id, direction.id, reflection.id, distances.map_or(0, |t| t.id), depth.id, made[0].id];
++        let positions = shown.positions.as_deref();
++        let of = [colour.id, direction.id, reflection.id, distances.map_or(0, |t| t.id), depth.id, positions.map_or(0, |t| t.id), made[0].id,
++            paired.map_or(0, |(src, _)| src.id), paired.map_or(0, |(_, dst)| dst.id)];
+         if let Some(h) = self.heaps.iter_mut().find(|h| h.of == of && h.srgb == shown.srgb) {
+             h.used = Instant::now();
+             return Ok(h.heap.clone());
+         }
+         let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+-            NumDescriptors: (READ + WRITTEN) as u32,
++            NumDescriptors: (READ + WRITTEN + if paired.is_some() { 2 } else { 0 }) as u32,
+             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+             NodeMask: 0,
+         };
+@@ -180,10 +228,17 @@ impl Guides {
+         show(device, Some(reflection), 28, at(2))?;
+         show(device, distances, 10, at(3))?;
+         show(device, Some(depth), 0, at(4))?;
++        show(device, positions, positions.map_or(42, |t| t.title.format), at(READ + WRITTEN - 1))?;
+         for (n, t) in made.iter().enumerate() {
+             let (words, _) = t.view(None, true).ok_or("shaders may not write Ray Reconstruction's guides")?;
+             // SAFETY: a texture of ours, a description the card takes, a place in the heap.
+-            unsafe { device.CreateUnorderedAccessView(&t.resource, None, Some(&as_desc::<D3D12_UNORDERED_ACCESS_VIEW_DESC, 10>(&words)), at(READ + n)) };
++            unsafe { device.CreateUnorderedAccessView(&t.resource, None, Some(&as_desc::<D3D12_UNORDERED_ACCESS_VIEW_DESC, 10>(&words)), at(READ - 1 + n)) };
++        }
++        if let Some((src, dst)) = paired {
++            show(device, Some(src), 10, at(READ + WRITTEN))?;
++            let (words, _) = dst.view(None, true).ok_or("unwritable indoor reflection input")?;
++            // SAFETY: two extra descriptors and a typed FP16 UAV.
++            unsafe { device.CreateUnorderedAccessView(&dst.resource, None, Some(&as_desc::<D3D12_UNORDERED_ACCESS_VIEW_DESC, 10>(&words)), at(READ + WRITTEN + 1)) };
+         }
+         self.heaps.push(Heap { of, srgb: shown.srgb, heap: heap.clone(), used: Instant::now() });
+         Ok(heap)
 diff --git a/crates/hustler-pc/src/render/hooks_upscale.rs b/crates/hustler-pc/src/render/hooks_upscale.rs
 index 5060f4dff88239447bd684845b3375a5baf7088f..bb83599ae801ad7e220be96bacdc8ed7615e706a 100644
 --- a/crates/hustler-pc/src/render/hooks_upscale.rs
@@ -452,8 +1270,83 @@ index 5060f4dff88239447bd684845b3375a5baf7088f..bb83599ae801ad7e220be96bacdc8ed7
              done = Err("there is no list for it".into());
          }
      });
+diff --git a/crates/hustler-pc/src/render/indoor.rs b/crates/hustler-pc/src/render/indoor.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..30c3eacb026bcea873cb56d1332daff3ab447189
+--- /dev/null
++++ b/crates/hustler-pc/src/render/indoor.rs
+@@ -0,0 +1,69 @@
++//! Interior weight for reflection fallback shaders. Only the optional shader
++//! variants declare this value in a previously unused word of their b0.
++//! The script side reads the primary view, fades at doors and never calls
++//! game functions from the GPU recorder threads.
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::time::Instant;
++
++// "ROOM" in the pack's private source namespace (FROM_US + ROOM).
++pub(super) const ROOM: u32 = 0x524F_4F4D;
++static SAMPLE: AtomicU64 = AtomicU64::new(0);
++static START: OnceLock<Instant> = OnceLock::new();
++
++fn now() -> u32 {
++    START.get_or_init(Instant::now).elapsed().as_millis() as u32
++}
++
++fn new_sample(t: u32, value: f32) -> u64 {
++    let v = if value.is_finite() { value.clamp(0., 1.) } else { 0. };
++    u64::from(t) << 32 | u64::from(v.to_bits())
++}
++
++fn read_sample(t: u32, sample: u64) -> u32 {
++    // Invalid or stale camera data must leave the game's original image alone.
++    if t.wrapping_sub((sample >> 32) as u32) > 1000 { 0 } else { sample as u32 }
++}
++
++pub fn set(value: f32) {
++    let next = new_sample(now(), value);
++    let prior = SAMPLE.swap(next, Ordering::Relaxed);
++    #[cfg(not(test))]
++    if (prior as u32 == 1f32.to_bits()) != (next as u32 == 1f32.to_bits()) {
++        tracing::info!("WRAITH reflections: primary view {}", if next as u32 == 1f32.to_bits() { "indoors" } else { "leaving interior" });
++    }
++    #[cfg(test)]
++    let _ = prior;
++}
++
++pub(super) fn word() -> u32 {
++    let sample = SAMPLE.load(Ordering::Relaxed);
++    if sample as u32 == 0 { return 0; }
++    read_sample(now(), sample)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn limits() {
++        for (value, expected) in [(0.,0.),(-1.,0.),(1.,1.),(0.23,0.23),(2.,1.),(f32::NAN,0.),(f32::INFINITY,0.)] {
++            assert_eq!(f32::from_bits(read_sample(25,new_sample(13,value))),expected);
++        }
++    }
++    #[test]
++    fn stale_and_wrap() {
++        let t = u32::MAX - 10;
++        let sample = new_sample(t,1.);
++        assert_eq!(read_sample(30,sample),1f32.to_bits());
++        assert_eq!(read_sample(991,sample),0);
++        assert_eq!(read_sample(5,0),0);
++    }
++    #[test]
++    fn live_word() {
++        set(0.65);
++        assert_eq!(word(),0.65f32.to_bits());
++        set(0.);
++        assert_eq!(word(),0);
++    }
++}
 diff --git a/crates/hustler-pc/src/render/layouts.rs b/crates/hustler-pc/src/render/layouts.rs
-index f725647ec360717cb75520550335f9f7c9cafce7..cb5c7565d9fff8b71806f90325685390bf71f06e 100644
+index f725647ec360717cb75520550335f9f7c9cafce7..6720150357a2d2de33491e7f55e7399679d72fe6 100644
 --- a/crates/hustler-pc/src/render/layouts.rs
 +++ b/crates/hustler-pc/src/render/layouts.rs
 @@ -48,7 +48,14 @@ impl Layout {
@@ -510,7 +1403,23 @@ index f725647ec360717cb75520550335f9f7c9cafce7..cb5c7565d9fff8b71806f90325685390
  }
  
  /// Has `f` record what shaders write into all of some textures that are at home, and brings them back there.
-@@ -340,17 +350,19 @@ pub(crate) struct Tracker {
+@@ -265,6 +275,15 @@ pub(super) fn written<const N: usize>(list: &ID3D12GraphicsCommandList7, these:
+     turn(Layout::Written, Layout::Home);
+ }
+ 
++/// The upscaler keeps its output writable across both passes. Lend it to
++/// a diagnostic copy and restore that exact layout before the next pass.
++pub(super) fn read_written(list: &ID3D12GraphicsCommandList7, tex: &Tex, copy: impl FnOnce()) {
++    let id = windows::core::Interface::as_raw(&tex.resource) as usize;
++    put(list, false, &[barrier(id, Layout::Written, Layout::Home, None)]);
++    copy();
++    put(list, false, &[barrier(id, Layout::Home, Layout::Written, None)]);
++}
++
+ /// Copies the parts of a texture whose twins take over, or give back.
+ fn hand_over(list: &ID3D12GraphicsCommandList7, c: &Change) {
+     let [mips, slices] = c.of;
+@@ -340,17 +359,19 @@ pub(crate) struct Tracker {
  
  impl Tracker {
      /// Changes the layout of a part: one barrier where all of it was in one layout, else one for each subresource.
@@ -532,7 +1441,7 @@ index f725647ec360717cb75520550335f9f7c9cafce7..cb5c7565d9fff8b71806f90325685390
              if from != target {
                  let whole = range == Range::whole(&state.tex);
                  *memory |= pending.push(Change { resource, twins, of, from, to: target, range: (!whole).then_some(range) });
-@@ -360,6 +372,7 @@ impl Tracker {
+@@ -360,6 +381,7 @@ impl Tracker {
          }
          for i in range.each(mips, slices) {
              let (from, to) = (state.now[i], to(i));
@@ -540,7 +1449,7 @@ index f725647ec360717cb75520550335f9f7c9cafce7..cb5c7565d9fff8b71806f90325685390
              if from != to {
                  *memory |= pending.push(Change { resource, twins, of, from, to, range: Some(Range::one(i as u32, mips, slices)) });
                  state.now[i] = to;
-@@ -385,7 +398,7 @@ impl Tracker {
+@@ -385,7 +407,7 @@ impl Tracker {
          let state = self.entry(tex);
          range.each(mips, slices).for_each(|i| state.want[i] = to);
          if now {
@@ -549,7 +1458,7 @@ index f725647ec360717cb75520550335f9f7c9cafce7..cb5c7565d9fff8b71806f90325685390
          }
          if self.bound.iter().any(|b| b.tex.id == tex.id) {
              self.settled = false;
-@@ -421,16 +434,19 @@ impl Tracker {
+@@ -421,16 +443,19 @@ impl Tracker {
          }
          if !same {
              // What is no target any more goes back; what stays one keeps its layout.
@@ -572,7 +1481,7 @@ index f725647ec360717cb75520550335f9f7c9cafce7..cb5c7565d9fff8b71806f90325685390
          }
          self.settled = true;
      }
-@@ -446,23 +462,21 @@ impl Tracker {
+@@ -446,23 +471,21 @@ impl Tracker {
  
      fn back(&mut self, b: &Bound) {
          if let Some(state) = self.states.get_mut(&b.tex.id) {
@@ -599,7 +1508,7 @@ index f725647ec360717cb75520550335f9f7c9cafce7..cb5c7565d9fff8b71806f90325685390
          }
          if self.bound.iter().any(|b| b.tex.id == tex.id) {
              self.settled = false;
-@@ -490,8 +504,8 @@ impl Tracker {
+@@ -490,8 +513,8 @@ impl Tracker {
          for state in self.states.values_mut() {
              if state.want.iter().any(|w| *w != Layout::Home) {
                  self.counts.entered += 1;
@@ -610,7 +1519,7 @@ index f725647ec360717cb75520550335f9f7c9cafce7..cb5c7565d9fff8b71806f90325685390
              }
          }
      }
-@@ -504,7 +518,7 @@ impl Tracker {
+@@ -504,7 +527,7 @@ impl Tracker {
          self.memory = true;
          for state in self.states.values_mut() {
              let whole = Range::whole(&state.tex);
@@ -619,7 +1528,7 @@ index f725647ec360717cb75520550335f9f7c9cafce7..cb5c7565d9fff8b71806f90325685390
          }
          written
      }
-@@ -538,11 +552,27 @@ impl Tracker {
+@@ -538,11 +561,27 @@ impl Tracker {
          if self.pending.changes.is_empty() && !self.memory {
              return;
          }
@@ -652,7 +1561,7 @@ index f725647ec360717cb75520550335f9f7c9cafce7..cb5c7565d9fff8b71806f90325685390
              // What hands texels to twins or back has the copy between two barriers: both sides at home, then where they go.
              let (mut before, mut after) = (Vec::with_capacity(of.len()), Vec::new());
              for c in of {
-@@ -566,7 +596,7 @@ impl Tracker {
+@@ -566,7 +605,7 @@ impl Tracker {
                  }
              }
              let hands = of.iter().filter(|c| c.hands_over()).count() as u64;
@@ -661,7 +1570,7 @@ index f725647ec360717cb75520550335f9f7c9cafce7..cb5c7565d9fff8b71806f90325685390
              if hands != 0 {
                  of.iter().filter(|c| c.hands_over()).for_each(|c| hand_over(list, c));
                  self.counts.handed += hands;
-@@ -574,6 +604,8 @@ impl Tracker {
+@@ -574,6 +613,8 @@ impl Tracker {
              }
          }
          self.counts.textures += changes.len() as u64;
@@ -671,10 +1580,26 @@ index f725647ec360717cb75520550335f9f7c9cafce7..cb5c7565d9fff8b71806f90325685390
          self.memory = false;
          self.pending.batch = 0;
 diff --git a/crates/hustler-pc/src/render/mod.rs b/crates/hustler-pc/src/render/mod.rs
-index b6c36516d0d5d83547b3eb945e2d213266f31eba..c64446cf20176580c1365c44b21a09b3a2b08754 100644
+index b6c36516d0d5d83547b3eb945e2d213266f31eba..c136b6d33e3a9587466e5d1a4eb54b8d151b623d 100644
 --- a/crates/hustler-pc/src/render/mod.rs
 +++ b/crates/hustler-pc/src/render/mod.rs
-@@ -144,7 +144,7 @@ pub(crate) use hooks::upscale::{Asked, Named, upscale};
+@@ -26,6 +26,7 @@ pub(crate) mod both;
+ pub(crate) mod buffers;
+ mod card;
+ pub(crate) mod clock;
++pub(crate) mod comparison;
+ mod beyond;
+ pub(crate) mod compiled;
+ mod costs;
+@@ -84,6 +85,7 @@ pub mod output;
+ mod pace;
+ mod quiet;
+ mod rooms;
++pub mod indoor;
+ pub mod pictures;
+ mod present;
+ mod listing;
+@@ -144,7 +146,7 @@ pub(crate) use hooks::upscale::{Asked, Named, upscale};
  pub(crate) use sharpen::Sharp;
  pub(crate) use moved::{About, Moved, take as take_moved, want as want_moved, wanted as wants_moved};
  pub use prepare::{compile_everything, only_compiles};
@@ -728,8 +1653,20 @@ index 8a6136193094213ac465de48ccbb332556d2fee7..03d8863c9963f3182096167b3fab6b77
 +        assert_eq!((registered, pairs), (matches, reads));
 +    }
  }
+diff --git a/crates/hustler-pc/src/render/pictures.rs b/crates/hustler-pc/src/render/pictures.rs
+index 923aaa45265852e67ea829474fa0c4227f58b75b..764e87b7bca2f2bfe4d2a20b0cf7d21c716dcb47 100644
+--- a/crates/hustler-pc/src/render/pictures.rs
++++ b/crates/hustler-pc/src/render/pictures.rs
+@@ -48,6 +48,7 @@ pub(crate) fn keep(path: &Path) -> bool {
+     let mut all = wishes();
+     let free = !all.iter().any(|w| w.kept);
+     if free {
++        super::comparison::request();
+         all.push(Wish { path: path.to_owned(), from, taken: false, done: None, kept: true });
+     }
+     free
 diff --git a/crates/hustler-pc/src/render/recorder.rs b/crates/hustler-pc/src/render/recorder.rs
-index e81665916764a5d1410fe52df0972701eea3a255..5783a3f671f046f2be18b8737286193a895ba87d 100644
+index e81665916764a5d1410fe52df0972701eea3a255..40020333de358c4842cece86193d2c799280b08b 100644
 --- a/crates/hustler-pc/src/render/recorder.rs
 +++ b/crates/hustler-pc/src/render/recorder.rs
 @@ -94,12 +94,14 @@ pub(crate) struct Open {
@@ -822,6 +1759,14 @@ index e81665916764a5d1410fe52df0972701eea3a255..5783a3f671f046f2be18b8737286193a
                  if kept && v.what & word::TABLE != 0 && is_set(v) {
                      continue;
                  }
+@@ -2866,6 +2884,7 @@ impl Recorder {
+                 let at = roots.table_at(slot).and_then(|i| unsafe { self.structure_named(n, i, entry) }).unwrap_or(0);
+                 if high { (at >> 32) as u32 } else { at as u32 }
+             }
++            Some(&(_, Source::Other(super::indoor::ROOM))) => super::indoor::word(),
+             Some(&(_, Source::Other(what))) => {
+                 self.r.why(&format!("a program wants a word of kind {what:#x}"));
+                 0
 diff --git a/crates/hustler-pc/src/render/recorder_tests.rs b/crates/hustler-pc/src/render/recorder_tests.rs
 index fbcdd2304edbcb615aa24bf7f6cd30ed7151c05d..fbb81838c51c97927cce8fa2e9adff4e1ea44248 100644
 --- a/crates/hustler-pc/src/render/recorder_tests.rs
@@ -839,6 +1784,49 @@ index fbcdd2304edbcb615aa24bf7f6cd30ed7151c05d..fbb81838c51c97927cce8fa2e9adff4e
          drop(allocator);
          open.back.iter_mut().for_each(|d| d.seen = seen);
          self.returns.deliver(open.back);
+diff --git a/crates/hustler-pc/src/render/returns.rs b/crates/hustler-pc/src/render/returns.rs
+index 437219637859a1c00a59c59f74ce1e8e04b89376..360af4ff712b7c89575ffea64fc56dcc2bfb12d7 100644
+--- a/crates/hustler-pc/src/render/returns.rs
++++ b/crates/hustler-pc/src/render/returns.rs
+@@ -68,13 +68,17 @@ pub(crate) struct Room {
+ }
+ 
+ impl Room {
++    pub(super) fn dedicated(device: &ID3D12Device, bytes: u64) -> Result<Self, String> {
++        Ok(Self { chunk: Chunk::new(device, bytes)?, at: 0, bytes })
++    }
++
+     pub(crate) fn buffer(&self) -> &ID3D12Resource {
+         &self.chunk.buffer
+     }
+ 
+     /// # Safety
+     /// The card is through with the list that copies there.
+-    unsafe fn bytes(&self) -> &[u8] {
++    pub(super) unsafe fn bytes(&self) -> &[u8] {
+         // SAFETY: inside the mapping, which lives as long as the piece; the caller's for the rest.
+         unsafe { std::slice::from_raw_parts((self.chunk.cpu as u64 + self.at) as *const u8, self.bytes as usize) }
+     }
+@@ -82,6 +86,7 @@ impl Room {
+ 
+ /// Where the title looks for it.
+ pub(crate) enum To {
++    Comparison(Arc<super::comparison::Record>),
+     /// Rows from an address of the processor's on, `row` bytes of each; `pitch`: how far it is from one to the next in the room, and there. (What lies
+     /// between them is not ours.)
+     Address { at: u64, row: u64, pitch: [u64; 2], rows: u64 },
+@@ -186,6 +191,11 @@ impl Returns {
+         // SAFETY: the card is through with its list ([`Self::deliver`]).
+         let bytes = unsafe { d.room.bytes() };
+         let there = match &d.to {
++            To::Comparison(record) => {
++                // SAFETY: the copy fence has retired. The worker owns the entire allocation.
++                unsafe { super::comparison::finish(record.clone(), d.room) };
++                return;
++            }
+             &To::Address { at, row, pitch, rows } => {
+                 self.counts.rows.fetch_add(1, Relaxed);
+                 if pitch == [row; 2] || rows == 1 {
 diff --git a/crates/hustler-pc/src/render/screen.rs b/crates/hustler-pc/src/render/screen.rs
 index d964db6ddb734d5f1bb814fb9898515d30d8bfa8..2833b136c3a39e2ac4ef069712c3cb75150a3a1a 100644
 --- a/crates/hustler-pc/src/render/screen.rs
@@ -1520,6 +2508,132 @@ index 53919d4e4497a97c26dd1e235a847fbdeb4ae1d3..e9b3ace3866164e70d4d3285758e2e56
      b.quiet();
  }
  
+diff --git a/crates/hustler-pc/src/render/surfaces.rs b/crates/hustler-pc/src/render/surfaces.rs
+index fe1675f6ac5d8316c6aa6dc0cacc84cb9ab7335f..5c499a9c6bb12a09c09e35242922988d4e5bc075 100644
+--- a/crates/hustler-pc/src/render/surfaces.rs
++++ b/crates/hustler-pc/src/render/surfaces.rs
+@@ -33,6 +33,8 @@ pub(super) const RESOLVE: u64 = 0x7188_3e40_620a_567a;
+ /// Which of its views has the distances: the root parameter of the table, and the entry. A quarter of that picture, its top left, has them in red, in
+ /// metres (with a sign that says something else).
+ pub(super) const DISTANCES: (u8, u32) = (1, 2);
++/// TemporalResolve2 t2 (root table 1). Its first word identifies the traced pixel.
++pub(super) const SAMPLE_INFO: u32 = 6;
+ /// The format of that picture.
+ const HALVES: u32 = 10;
+ /// The distances are of the picture that is made large if they were copied in this frame or so: threads record in no fixed order, but the card has the
+@@ -82,6 +84,9 @@ fn choose(sets: &[Set], drawn: [u32; 2], now: u64) -> Result<Set, &'static str>
+ 
+ struct Distances {
+     copy: Arc<Tex>,
++    positions: Option<Arc<Tex>>,
++    active: bool,
++    requested: Option<u32>,
+     frame: u64,
+ }
+ 
+@@ -102,6 +107,7 @@ pub(crate) struct Shown<'a> {
+     pub(super) reflection: Arc<Tex>,
+     /// (Ours, always at home.)
+     pub(super) distances: Option<Arc<Tex>>,
++    pub(super) positions: Option<Arc<Tex>>,
+ }
+ 
+ impl Shown<'_> {
+@@ -114,9 +120,9 @@ impl Shown<'_> {
+     ///
+     /// # Safety
+     /// `list` is open; `depth` and [`Self::engines`] are at home in it and stay until the card has run it.
+-    pub(crate) unsafe fn guides(&self, list: &ID3D12GraphicsCommandList7, depth: &Tex, drawn: [u32; 2], view: &View) -> Result<Made, String> {
++    pub(crate) unsafe fn guides(&self, list: &ID3D12GraphicsCommandList7, depth: &Tex, scene: Option<&Tex>, drawn: [u32; 2], view: &View) -> Result<Made, String> {
+         // SAFETY: by contract.
+-        unsafe { lock(&self.r.surfaces.guides).record(self.r, list, self, depth, drawn, view) }
++        unsafe { lock(&self.r.surfaces.guides).record(self.r, list, self, depth, scene, drawn, view) }
+     }
+ }
+ 
+@@ -142,7 +148,7 @@ impl Surfaces {
+     }
+ 
+     /// Where the distances in `from`, a view of the reflections' pass, are to be copied, and how large that part is.
+-    pub(super) fn room(&self, r: &Renderer, from: &Tex) -> Option<(Arc<Tex>, [u32; 2])> {
++    pub(super) fn room(&self, r: &Renderer, from: &Tex, positions: Option<u32>) -> Option<(Arc<Tex>, Option<Arc<Tex>>, [u32; 2])> {
+         let t = &from.title;
+         let is = t.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32 && t.samples == 1 && t.slices() == 1 && from.format == HALVES;
+         let part = [t.width as u32 / 2, t.height / 2];
+@@ -152,9 +158,13 @@ impl Surfaces {
+         }
+         let frame = r.ends.all();
+         let mut distances = lock(&self.distances);
+-        if let Some(d) = distances.as_mut().filter(|d| d.copy.title.width == u64::from(part[0]) && d.copy.title.height == part[1]) {
++        if let Some(d) = distances.as_mut().filter(|d| d.copy.title.width == u64::from(part[0]) && d.copy.title.height == part[1]
++            && (positions.is_none() || d.requested == positions)) {
+             d.frame = frame;
+-            return Some((d.copy.clone(), part));
++            // Do not use a previous dispatch's offsets, or recreate the buffer
++            // on every frame if allocation failed or the slot went missing.
++            d.active = positions.is_some() && d.positions.is_some();
++            return Some((d.copy.clone(), d.positions.clone().filter(|_| d.active), part));
+         }
+         let shape = Shape { dimension: t.dimension, width: part[0].into(), height: part[1], depth: 1, mips: 1, format: HALVES, samples: 1, flags: 0 };
+         let copy = match r.textures.make(shape) {
+@@ -165,10 +175,21 @@ impl Surfaces {
+             }
+         };
+         tracing::info!("PC renderer: the reflections' distances are kept, {}x{}", part[0], part[1]);
+-        if let Some(old) = distances.replace(Distances { copy: copy.clone(), frame }) {
++        let requested = positions;
++        let positions = requested.and_then(|format| {
++            match r.textures.make(Shape { format, ..shape }) {
++                Ok(tex) => {
++                    tracing::info!("RR ray positions: {}x{} uint view {format}", part[0], part[1]);
++                    Some(Arc::new(tex))
++                },
++                Err(why) => { r.why(&why); None }
++            }
++        });
++        if let Some(old) = distances.replace(Distances { copy: copy.clone(), positions: positions.clone(), active: positions.is_some(), requested, frame }) {
+             r.textures.give_back(old.copy);
++            if let Some(tex) = old.positions { r.textures.give_back(tex); }
+         }
+-        Some((copy, part))
++        Some((copy, positions, part))
+     }
+ 
+     /// The surfaces in a picture of which `drawn` is drawn.
+@@ -178,8 +199,10 @@ impl Surfaces {
+         let [Some(colour), Some(direction), Some(reflection)] = set.these.map(|(object, id)| r.textures.get(object).filter(|t| t.id == id)) else {
+             return Err("the pictures of the surfaces are gone");
+         };
+-        let distances = lock(&self.distances).as_ref().filter(|d| now.saturating_sub(d.frame) <= OF_NOW).map(|d| d.copy.clone());
+-        Ok(Shown { r, colour, srgb: set.srgb, direction, reflection, distances })
++        let (distances, positions) = lock(&self.distances).as_ref()
++            .filter(|d| now.saturating_sub(d.frame) <= OF_NOW && d.copy.title.width == u64::from(drawn[0] / 2) && d.copy.title.height == drawn[1] / 2)
++            .map(|d| (Some(d.copy.clone()), d.positions.clone().filter(|_| d.active))).unwrap_or_default();
++        Ok(Shown { r, colour, srgb: set.srgb, direction, reflection, distances, positions })
+     }
+ 
+     /// A frame is over: what nobody needs goes.
+@@ -188,6 +211,7 @@ impl Surfaces {
+         lock(&self.sets).retain(|s| wanted && now.saturating_sub(s.frame) <= LATELY);
+         if let Some(d) = lock(&self.distances).take_if(|d| !wanted || now.saturating_sub(d.frame) > LATELY) {
+             r.textures.give_back(d.copy);
++            if let Some(tex) = d.positions { r.textures.give_back(tex); }
+         }
+         lock(&self.guides).frame(r, wanted);
+     }
+diff --git a/crates/hustler-pc/src/render/surfaces_tests.rs b/crates/hustler-pc/src/render/surfaces_tests.rs
+index 9e39e7d765f6e548e49d0b4821dc48d311ec34e6..4c31405d4b08381d4f4c36acac58af36b2ef2d2a 100644
+--- a/crates/hustler-pc/src/render/surfaces_tests.rs
++++ b/crates/hustler-pc/src/render/surfaces_tests.rs
+@@ -229,7 +229,7 @@ fn what_the_engine_draws_becomes_what_the_model_reads() {
+     let mut made = Vec::new();
+     for _ in 0..2 {
+         // SAFETY: an open list that has them at home.
+-        aside(&mut d, &these, |list| made.push(unsafe { shown.guides(list, &deep, SIZE, &view()) }.expect("guides")));
++        aside(&mut d, &these, |list| made.push(unsafe { shown.guides(list, &deep, None, SIZE, &view()) }.expect("guides")));
+     }
+     let [first, second] = &made[..] else { panic!() };
+     // (The same ones serve picture after picture.)
 diff --git a/crates/hustler-pc/src/render/testgpu.rs b/crates/hustler-pc/src/render/testgpu.rs
 index ac5c2cb397dd6f4c2918cacde26bfc0f2cc10f9f..aa1a274cfc25609f401db4daac018fdf397475d2 100644
 --- a/crates/hustler-pc/src/render/testgpu.rs
@@ -1546,6 +2660,72 @@ index ac5c2cb397dd6f4c2918cacde26bfc0f2cc10f9f..aa1a274cfc25609f401db4daac018fdf
              let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
              queue.Signal(&fence, 1).expect("signal");
              fence.SetEventOnCompletion(1, Default::default()).expect("wait");
+diff --git a/crates/hustler-pc/src/render/transfer.rs b/crates/hustler-pc/src/render/transfer.rs
+index f4af7673f687a0faa8c0ff8c3392fb10b2dc1a29..364a654943a6a136c829bbbb4bccc0ee6ee59f52 100644
+--- a/crates/hustler-pc/src/render/transfer.rs
++++ b/crates/hustler-pc/src/render/transfer.rs
+@@ -898,9 +898,47 @@ impl Recorder {
+         let Some(from) = object.and_then(|object| r.textures.get(object)) else {
+             return r.why("the reflections' distances are in no picture");
+         };
+-        let Some((to, [width, height])) = r.surfaces.room(r, &from) else { return };
++        // TemporalResolve2's t2 carries the location of the actual ray within
++        // the 2x2 block. Keep the raw bits, including all-ones, across the copy.
++        let positions = (|| {
++            // SAFETY: same root table, same dispatch as DISTANCES above.
++            let says = unsafe {
++                let table = Pipe::Compute.roots(self.ctx)?.table_at(parameter)?;
++                let record = self.cell(1, table, surfaces::SAMPLE_INFO).record;
++                if record == 0 { return None; }
++                r.views.read(record)?
++            };
++            let (object, desc) = match says {
++                Says::Shader { resource, desc } => (resource.object, desc),
++                Says::Placed { unordered: false, desc, .. } =>
++                    (r.textures.target_at(u64::from(desc[10]) | u64::from(desc[11]) << 32)?, Some(desc[..10].try_into().ok()?)),
++                _ => return None,
++            };
++            let source = r.textures.get(object)?;
++            let t = &source.title;
++            let (view, part) = source.view(desc.as_ref(), false)?;
++            if view[1] != 4 || part.first_mip != 0 || part.plane != 0 || source.depth() || (view[2] & 7) != 0 ||
++                t.samples != 1 || t.slices() != 1 || source.id == from.id ||
++                ![from.title.width, from.title.width/2].contains(&t.width) ||
++                ![from.title.height, from.title.height/2].contains(&t.height) { return None; }
++            // R32, RG32 and RGBA32 have UINT views in the same DXGI family.
++            let fmt = match view[0] { 41 | 42 => 42, 16 | 17 => 17, 2 | 3 => 3, _ => return None };
++            if family(source.format) != family(fmt) { return None; }
++            Some((source, fmt))
++        })();
++        static MODE: AtomicU32 = AtomicU32::new(u32::MAX);
++        let fmt = positions.as_ref().map(|(_, f)| *f);
++        let mode = fmt.unwrap_or_default();
++        if MODE.swap(mode, Relaxed) != mode {
++            tracing::info!("RR sample position format {mode} (0 uses conservative quad agreement)");
++        }
++        let Some((to, offsets, [width, height])) = r.surfaces.room(r, &from, fmt) else { return };
++        let pair = offsets.zip(positions);
+         let whole = Range::whole(&from);
+         self.tracker.visit(&from, whole);
++        if let Some((_, (source, _))) = &pair {
++            self.tracker.visit(source, Range::whole(source));
++        }
+         let list = self.list();
+         self.tracker.emit(&list);
+         let [to, own] = [&to, &from].map(|t| Spot { resource: t.resource.clone(), rows: None, part: 0, address: 0 });
+@@ -908,6 +946,12 @@ impl Recorder {
+         // SAFETY: a texture at home, and one of ours that is always; a part that both have.
+         unsafe { list.CopyTextureRegion(&to.api(), 0, 0, 0, &own.api(), Some(&part)) };
+         self.tracker.after_visit(&from, whole);
++        if let Some((offsets, (source, _))) = pair {
++            let [dst, src] = [&offsets, &source].map(|t| Spot { resource: t.resource.clone(), rows: None, part: 0, address: 0 });
++            // SAFETY: matching format family and validated mip-0 bounds above.
++            unsafe { list.CopyTextureRegion(&dst.api(), 0, 0, 0, &src.api(), Some(&part)) };
++            self.tracker.after_visit(&source, Range::whole(&source));
++        }
+         self.tracker.memory();
+     }
+ 
 diff --git a/crates/hustler-pc/src/render/upscale_tests.rs b/crates/hustler-pc/src/render/upscale_tests.rs
 index b56691395f3d4cc7a45f35fb55257389b241857d..2adf8e10c52a7c969e0d653d00b6751626a58067 100644
 --- a/crates/hustler-pc/src/render/upscale_tests.rs
@@ -2219,7 +3399,7 @@ index 742bd44a8be93872acecdcc9cf8fb045a04be0e4..61c5e583ac6388336ed32b7685340130
          done
      }
 diff --git a/crates/hustler-pc/src/upscaler/mod.rs b/crates/hustler-pc/src/upscaler/mod.rs
-index 54001b0d421d6908382f645792faf71d94f84fb7..05a24e9b4d4c8a71eb560570451a315bdc87c10f 100644
+index 54001b0d421d6908382f645792faf71d94f84fb7..43a8fc72ffdb93513f84689a9158541b24aed42a 100644
 --- a/crates/hustler-pc/src/upscaler/mod.rs
 +++ b/crates/hustler-pc/src/upscaler/mod.rs
 @@ -25,6 +25,7 @@ mod ffx;
@@ -2256,7 +3436,7 @@ index 54001b0d421d6908382f645792faf71d94f84fb7..05a24e9b4d4c8a71eb560570451a315b
  ) -> Result<Made, String> {
      let [Some(colour), Some(depth), Some(motion), exposure, reactive, composition] = read else {
          let [colour, depth, motion, ..] = read.map(told);
-@@ -483,13 +485,18 @@ unsafe fn record(
+@@ -483,13 +485,31 @@ unsafe fn record(
      let [reactive, composition] = [reactive, composition].map(|t| or_none(t.filter(|t| holds("a mask", t, p.drawn).is_ok())));
      let objects = Objects { colour: raw(colour), depth: raw(depth), motion: raw(motion), exposure: or_none(exposure), reactive, composition, output: raw(output) };
      // (What it is told of the surfaces is there until some frames after this one.)
@@ -2264,19 +3444,34 @@ index 54001b0d421d6908382f645792faf71d94f84fb7..05a24e9b4d4c8a71eb560570451a315b
 +    let mut by_rays = |dlss: &mut Dlss, (surfaces, view): (&Surfaces, &View)| {
 +        stages.mark(crate::render::clock::GUIDES, "guide textures");
          // SAFETY: by contract.
-         let made = unsafe { surfaces.guides(list, depth, p.drawn, view) }?;
+-        let made = unsafe { surfaces.guides(list, depth, p.drawn, view) }?;
++        let made = unsafe { surfaces.guides(list, depth, Some(colour), p.drawn, view) }?;
++        let input = made.stable.as_deref().unwrap_or(colour);
++        let reconstruction = Objects { colour: raw(input), ..objects };
          let distances = made.distances.as_deref();
          let guides = Guides { colour: raw(&made.colour), direction: raw(&made.direction), reflection: raw(&made.reflection), distances: or_none(distances), view };
++        let probe = crate::render::comparison::begin(
++            list, stages, [colour, output, &made.direction, &made.reflection, input], p.drawn, p.upscaled,
++            number, p.sound().jitter, p.sound().exposed,
++        );
 +        stages.mark(crate::render::clock::RECONSTRUCTION, "Ray Reconstruction with hooks");
          // SAFETY: by contract; ours are at home, where shaders may read them.
-         let went_on = unsafe { dlss.reconstruct(list.as_raw(), wanted, p, objects, guides, number) }?;
+-        let went_on = unsafe { dlss.reconstruct(list.as_raw(), wanted, p, objects, guides, number) }?;
++        let went_on = unsafe { dlss.reconstruct(list.as_raw(), wanted, p, reconstruction, guides, number) }?;
++        let prior = probe.as_ref().map(|shot| {
++            shot.after_rr(list, output);
++            native_nr::recordings()
++        });
 +        // SAFETY: the same list and resources as RR, before sharpening, frame generation or layout restoration.
 +        // NR is optional. A skipped pass must never cause a second upscale over a successful RR result.
 +        unsafe { native_nr::record(list, objects, wanted, p, !went_on, stages) };
++        if let (Some(shot), Some(prior)) = (probe, prior) {
++            shot.after_nr(list, output, went_on, native_nr::recordings() != prior);
++        }
          WITH_DISTANCES.fetch_add(u64::from(distances.is_some()), Relaxed);
          Ok::<_, String>(went_on)
      };
-@@ -509,6 +516,7 @@ unsafe fn record(
+@@ -509,6 +529,7 @@ unsafe fn record(
              }
          },
      }
@@ -2284,7 +3479,7 @@ index 54001b0d421d6908382f645792faf71d94f84fb7..05a24e9b4d4c8a71eb560570451a315b
      // SAFETY: by contract.
      unsafe { maker.run(list.as_raw(), wanted, p, objects, number) }.map(|went_on| Made { went_on, by_rays: false })
  }
-@@ -541,6 +549,7 @@ impl Trial {
+@@ -541,6 +562,7 @@ impl Trial {
          jitter: [f32; 2],
          known: Option<(&Surfaces, &View)>,
          upscaler: u64,
@@ -2292,7 +3487,7 @@ index 54001b0d421d6908382f645792faf71d94f84fb7..05a24e9b4d4c8a71eb560570451a315b
      ) -> Result<Made, String> {
          self.1 += 1;
          let [drawn, upscaled] = sizes;
-@@ -550,7 +559,7 @@ impl Trial {
+@@ -550,7 +572,7 @@ impl Trial {
          // SAFETY: there for the call.
          let p = Picture::of(unsafe { Description::at(d.at()) }.expect("a description"));
          // SAFETY: by contract.
@@ -2303,10 +3498,10 @@ index 54001b0d421d6908382f645792faf71d94f84fb7..05a24e9b4d4c8a71eb560570451a315b
      /// Whether there is Ray Reconstruction, or why not.
 diff --git a/crates/hustler-pc/src/upscaler/native_nr.rs b/crates/hustler-pc/src/upscaler/native_nr.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..1f7c355fe7a16eec06631b416c3dd55ec634dea5
+index 0000000000000000000000000000000000000000..3414d651163596405e8eeca4e1cc9e2df6cb91e9
 --- /dev/null
 +++ b/crates/hustler-pc/src/upscaler/native_nr.rs
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,223 @@
 +//! Optional post-RR pass. Its output remains the same UAV for sharpening and frame generation.
 +//! A single ticket follows a recorded list to its queue. Other frames keep RR if the ticket is busy.
 +
@@ -2403,6 +3598,7 @@ index 0000000000000000000000000000000000000000..1f7c355fe7a16eec06631b416c3dd55e
 +static STATE: AtomicU8 = AtomicU8::new(0);
 +static LAST_SCALE: AtomicU32 = AtomicU32::new(0);
 +static RECORDED: AtomicU64 = AtomicU64::new(0);
++pub(super) fn recordings() -> u64 { RECORDED.load(Relaxed) }
 +static SKIPPED: AtomicU64 = AtomicU64::new(0);
 +
 +#[cfg(test)]

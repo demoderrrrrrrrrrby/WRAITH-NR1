@@ -8,6 +8,8 @@ This patch is based on [GITC-Uplift v2.1.0](https://github.com/ghostinthecamera/
 
 ## What changes on the GPU
 
+The decoder falls back to the source pixel when its neighborhood has no usable support. It attenuates positive brightness corrections as confidence falls to protect edges and isolated highlights.
+
 On compatible whole-image RGBA16F surfaces the pass reads the source through an SRV, then changes it to a UAV for pointwise decode only after the neighborhood passes finish. The shader reads and writes the same pixel through one typed UAV. A format capability check, shader creation check and resource constraints guard this path. Other targets retain a source copy. The target returns in UAV state, including on early exit.
 
 The linear HDR path specializes color conversion. The edge-aware decoder uses a shared tile at eligible reductions, including partial thread groups. Larger ratios use the general sampling path. The encoder bounds its common reduction footprint. The descriptor table remembers null slots without caching live resource pointers.

@@ -1,6 +1,6 @@
 # WRAITH NR1 hardware panel
 
-This optional Windows x64 companion shows CPU and GPU utilization, temperature, power, system memory and video memory in a compact panel. It uses an independent click-through window. The game keeps its own FPS and frame-time display.
+This optional Windows x64 companion shows CPU and GPU utilization, temperature, power, system memory and video memory in a compact panel. It uses an independent click-through window. The renderer supplies the FPS and frame-time display. Both layouts show the rate of successful presentations including generated frames once the first valid sampling window completes. During warm-up, a reset, or a window with no generated pictures, the display falls back to engine FPS. The adjacent frame time and slowest 1% use engine milliseconds. The counter does not measure monitor scanout or input latency.
 
 ## Build
 

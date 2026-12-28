@@ -32,13 +32,16 @@ index 2700899abdf587656f15a3b67d3e919965d8622b..a0eb9f6e50b2118edd8a4ad5cfa8196d
              "${CMAKE_SOURCE_DIR}/shaders/look_common.hlsli" "${CMAKE_SOURCE_DIR}/shaders/vk_common.hlsli"
              "${CMAKE_SOURCE_DIR}/src/color/shader_values.h"
 diff --git a/shaders/decode_common.hlsli b/shaders/decode_common.hlsli
-index 8de91001afa5f57c1e4439bca296506ff435f65e..9e7dee10c8fe4f563ddef6779e0dea51d029476a 100644
+index 8de91001afa5f57c1e4439bca296506ff435f65e..0301b3954a52d24ee971e6424bff3d388c9e1c2b 100644
 --- a/shaders/decode_common.hlsli
 +++ b/shaders/decode_common.hlsli
-@@ -40,6 +40,47 @@ static const float SPATIAL_RADIUS = 1.5f;  // the tent's half-width, in work pix
- static const float RANGE_SIGMA = 0.5f;     // the range kernel's width, in stops
- static const float MIN_WEIGHT = 1e-4f;     // below this total the edge-aware sample falls back to bilinear
+@@ -38,7 +38,48 @@ Texture2D<float4> mask_texture : register(t3);  // Uplift's copy of UPLIFT_MASK,
  
+ static const float SPATIAL_RADIUS = 1.5f;  // the tent's half-width, in work pixels
+ static const float RANGE_SIGMA = 0.5f;     // the range kernel's width, in stops
+-static const float MIN_WEIGHT = 1e-4f;     // below this total the edge-aware sample falls back to bilinear
++static const float MIN_WEIGHT = 1e-4f;     // no reliable luminance match below this total
++
 +#if UPLIFT_VK_SOURCE_STORAGE && !defined(__spirv__)
 +// Direct D3D12 decode. Eight adjacent outputs span seven intervals, so at <=2/3
 +// their rounded centers cover at most six texels. One halo texel per side
@@ -60,7 +63,7 @@ index 8de91001afa5f57c1e4439bca296506ff435f65e..9e7dee10c8fe4f563ddef6779e0dea51
 +    const int2 src = clamp(tile_origin + int2(local), int2(0,0), int2(size)-1);
 +    // The change texture is RGBA16F. Every finite half is <= 65504 and is
 +    // exactly representable in shared FP32. A larger tag excludes a nonfinite
-+    // sample from all nine taps. The bilinear fallback reads the original.
++    // sample from all nine taps.
 +    const float4 value = change_texture.Load(int3(src, 0));
 +    shared_change[local.y * 8u + local.x] =
 +        all(isfinite(value)) ? value : float4(0.f, 0.f, 0.f, 131072.f);
@@ -79,11 +82,10 @@ index 8de91001afa5f57c1e4439bca296506ff435f65e..9e7dee10c8fe4f563ddef6779e0dea51
 +  return change_texture.Load(int3(clamp(tap, int2(0,0), int2(size)-1), 0));
 +}
 +#endif
-+
+ 
  // Classic: a bilinear sample of the change field at `position` (work pixels), clamped to its texels.
  float3 ChangeBilinear(float2 position, uint2 size) {
-   const float2 clamped = clamp(position, float2(0.f, 0.f), float2(size) - 1.f);
-@@ -51,21 +92,51 @@ float3 ChangeBilinear(float2 position, uint2 size) {
+@@ -51,29 +92,84 @@ float3 ChangeBilinear(float2 position, uint2 size) {
    return lerp(top, bottom, fraction.y);
  }
  
@@ -138,8 +140,27 @@ index 8de91001afa5f57c1e4439bca296506ff435f65e..9e7dee10c8fe4f563ddef6779e0dea51
          sum += weight * change.xyz;
          total += weight;
        }
-@@ -74,6 +145,13 @@ float3 ChangeEdgeAware(float2 position, uint2 size, float guide) {
+     }
+   }
++#if UPLIFT_VK_SOURCE_STORAGE && !defined(__spirv__)
++  // At a subpixel highlight there may be no matching work texel. Transferring
++  // nearby, unrelated exposure changes can make the highlight flicker as the
++  // footprint shifts. Fade to a zero change (identity in Compose) instead.
++  const float confidence = smoothstep(MIN_WEIGHT, 0.01f, total);
++  float3 edit = (sum / max(total, MIN_WEIGHT)) * confidence;
++  // A narrow reflection can have some support, yet most of the work
++  // footprint belongs to different light. Only fade extra brightness.
++  // The 1.5-wide tent has mass (5 - 2 * abs(phase)) / 3 per axis.
++  // Normalize by that exact phase so a flat surface retains its gain
++  // when the work and output grids move relative to each other.
++  const float2 tent = 5.f - 2.f * abs(position - float2(base));
++  const float agreement = (total * 9.f) / (tent.x * tent.y);
++  const float lift = smoothstep(0.50f, 0.98f, agreement);
++  edit.x = min(edit.x, 0.f) + max(edit.x, 0.f) * lift;
++  return edit;
++#else
    return (total >= MIN_WEIGHT ? sum / total : ChangeBilinear(position, size));
++#endif
  }
  
 +#if UPLIFT_VK_SOURCE_STORAGE && !defined(__spirv__)
@@ -152,7 +173,7 @@ index 8de91001afa5f57c1e4439bca296506ff435f65e..9e7dee10c8fe4f563ddef6779e0dea51
  // The mask's R channel, bilinear at this output pixel whatever the mask's size, clamped to [0, 1]; 1 when not finite.
  float MaskAt(uint2 pixel) {
    uint2 size;
-@@ -90,10 +168,16 @@ float MaskAt(uint2 pixel) {
+@@ -90,10 +186,16 @@ float MaskAt(uint2 pixel) {
  }
  
  // Region pixel `pixel` (0-based) in the stored encoding, with the source's alpha.
@@ -169,7 +190,7 @@ index 8de91001afa5f57c1e4439bca296506ff435f65e..9e7dee10c8fe4f563ddef6779e0dea51
    float3 change;
    if (upsampling == 0u) {
      change = change_texture.Load(int3(pixel, 0)).xyz;
-@@ -116,4 +200,15 @@ float4 DecodePixel(uint2 pixel) {
+@@ -116,4 +218,15 @@ float4 DecodePixel(uint2 pixel) {
                  source.a);
  }
  

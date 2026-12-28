@@ -7,6 +7,12 @@
 
 WRAITH builds on **[HUSTLER Native 18](https://git.gtahub.st/coin_tossing/CoinTosser) by CoinTosser** and **[GITC Uplift 2.1.0](https://github.com/ghostinthecamera/GITC-Uplift/tree/82db9512097c50057676f134e1bbc45a002764ca) by Hussain Abdullah**. This independent project publishes the changes as source patches.
 
+## Reflection and FPS update
+
+The compact and expanded overlays now count frames presented by the game **including generated frames**. The millisecond readouts still track engine work. The [reflection test build](renderer/reflections/README.md) adds a longer sampling sequence for floors, more stable glass history, and selective corrections for indoor highlights and polished metal before Ray Reconstruction. Each change can be tested separately.
+
+The driving numbers on this page predate this update. [PortWatch test profile and nomination details](PORTWATCH.md).
+
 ## What changed on the road
 
 Our early **VIctory** setup targeted 30 FPS with DLSS Performance. In one 98-second stretch, 124 of 2,771 presentation intervals took longer than 50 ms. **Foxhound** exposed another problem in our setup when parts of character faces failed to render. The early runs used different routes and counters, so we use the later matched drives to compare speed.
