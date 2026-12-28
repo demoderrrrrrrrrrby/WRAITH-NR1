@@ -3,6 +3,8 @@
 <p align="center"><strong>Oink City &nbsp; / &nbsp; Direct3D 12 &nbsp; / &nbsp; Windows x64</strong></p>
 <p align="center"><a href="renderer/HUSTLER.md">Renderer</a> &nbsp; · &nbsp; <a href="bridge/UPLIFT.md">Neural pass</a> &nbsp; · &nbsp; <a href="overlay/PANEL.md">Overlay</a> &nbsp; · &nbsp; <a href="BENCHMARKS.md">Frame times</a> &nbsp; · &nbsp; <a href="CONTRIBUTING.md">Contribute</a></p>
 
+**We run higher graphics settings than our early VIctory profile.** Our local setup moved from DLSS Performance to **DLSS Quality**. We run **125% draw scale**, **High lighting and shadows**, and **Ultra hair, water and reflections** at 3440 × 1440 HDR10. The [full settings table](#what-changed-on-the-road) lists the values to use when testing. The source patch leaves your own settings intact.
+
 **WRAITH NR1 is built for fast drives through Oink City.** At 135 mph, a car covers nearly ten feet in 50 milliseconds. That’s why we track how long the slowest frames take. Across eight city drives on an RTX 4070 Ti, WRAITH averaged **30.44 real FPS** and kept **all 2,114 measured driving frames under 50 ms**. The slowest took 46.03 ms.
 
 WRAITH builds on **[HUSTLER Native 18](https://git.gtahub.st/coin_tossing/CoinTosser) by CoinTosser** and **[GITC Uplift 2.1.0](https://github.com/ghostinthecamera/GITC-Uplift/tree/82db9512097c50057676f134e1bbc45a002764ca) by Hussain Abdullah**. This independent project publishes the changes as source patches.
