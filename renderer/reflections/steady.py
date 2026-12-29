@@ -27,6 +27,13 @@ import uuid
 from blake3 import blake3
 
 
+# Expected outputs for this release, including the glass table entry.
+# Check before writing so a compiler or input mismatch leaves no candidate.
+RELEASE = {
+    "render-steady.pack": "c0a7ad0506184b2ce5ce597943a8844eaa94b87d05fd859d2f40fa71bb75a7c3",
+    "render-steady-entries.bin": "1e3cb61e54e6ecc444c51d8555cd77a57c7b4726be1bc9eb70bc5908b268ccec"
+}
+
 GLASS = 0x34992F2B65A789A5
 MASKS = 0xF0C91B4D2578F5BF
 # Each triple pins the input DXIL, the binding record and the pack record
@@ -66,20 +73,48 @@ def fix_noise(text):
     return text
 
 
+GLASS_EXTRA_OPS = 4 + 4 * 3  # one shared confidence ramp and weight, then four ops per component
+
+
 def fix_glass(text):
     # Sparse tiles use the same gather as 5-8 blocks. A signed comparison
     # keeps counts below five out of the high-density path after subtraction.
     require("%609 = add i32 -5, %167\n" in text, "Unexpected glass tile count")
     text = change(text, "%169 = icmp ugt i32 5, %167\n", "%169 = icmp ugt i32 0, %167\n")
     text = change(text, "%620 = icmp ult i32 3, %609\n", "%620 = icmp slt i32 3, %609\n")
-    require("%2552 = select i1 %2504, float %2501, float 0x3FEF5C2900000000" in text,
-            "Unexpected history weight")
-    # Retain the existing temporal weight. An unsampled pixel has no new
-    # local ray to justify clipping history to another pane's neighborhood.
+    # The original shader already measures how far the reprojected value
+    # is from the local mean. %2488 is one through two standard deviations
+    # and zero at four. %2504 selects pixels with a fresh sample. The
+    # three phis merge the clipped and clipping-disabled history paths.
+    for instruction in (
+        "%2477 = fsub fast float %2465, %1583",
+        "%2488 = call float @dx.op.unary.f32(i32 7, float %2487)",
+        "%2504 = select i1 %2503, i1 %507, i1 %2502",
+        "%2534 = fmul fast float %2521, %2488",
+        *(f"%{2543+i} = phi float [ %{2463+i}, %2541 ], [ %{2538+i}, %2505 ]" for i in range(3)),
+    ):
+        require(text.count(instruction) == 1, "Unexpected glass history input")
+    # Sparse history stays untouched for agreement >= .75. Below .25,
+    # use the original clipped estimate with a weight of .25, matching
+    # the sampled path's minimum. Ramp both continuously in between.
+    # The two hex literals are the exact binary32 values for .73 and .98
+    # expressed in LLVM's double syntax. No extra texture reads or branches.
+    text = change(text, "%2552 = select i1 %2504, float %2501, float 0x3FEF5C2900000000\n",
+                  "%2552 = select i1 %2504, float %2501, float %stable.weight\n")
     anchor = "  %2546 = bitcast i32 %1628 to float"
-    extra = ""
+    extra = (
+        "  %stable.ramp = call float @dx.op.tertiary.f32(i32 46, float %2488, float 2.000000e+00, float -5.000000e-01)\n"
+        "  %stable.trust = call float @dx.op.unary.f32(i32 7, float %stable.ramp)\n"
+        "  %stable.keep = fcmp oeq float %stable.trust, 1.000000e+00\n"
+        "  %stable.weight = call float @dx.op.tertiary.f32(i32 46, float %stable.trust, float 0x3FE75C2900000000, float 2.500000e-01)\n"
+    )
     for i in range(3):
-        extra += f"  %stable.{i} = select i1 %2504, float %{2543+i}, float %{2463+i}\n"
+        # Select the original values explicitly for sampled pixels and
+        # high agreement so even a large HDR gap cannot perturb rounding.
+        extra += (f"  %stable.delta.{i} = fsub float %{2463+i}, %{2543+i}\n"
+                  f"  %stable.mix.{i} = call float @dx.op.tertiary.f32(i32 46, float %stable.delta.{i}, float %stable.trust, float %{2543+i})\n"
+                  f"  %stable.sparse.{i} = select i1 %stable.keep, float %{2463+i}, float %stable.mix.{i}\n"
+                  f"  %stable.{i} = select i1 %2504, float %{2543+i}, float %stable.sparse.{i}\n")
         start = f"%{2547+2*i} = fsub fast float "
         end = f", %{2546+2*i}\n"
         text = change(text, start + f"%{2543+i}" + end, start + f"%stable.{i}" + end)
@@ -176,7 +211,7 @@ class SDK:
                     if s.strip() and not s.startswith(";")]
 
         require(body(edited) == body(rebuilt), "Unexpected DXIL instruction changes")
-        require(len(body(rebuilt)) == len(body(before)) + (3 if key == GLASS else 0),
+        require(len(body(rebuilt)) == len(body(before)) + (GLASS_EXTRA_OPS if key == GLASS else 0),
                 "Unexpected instruction count")
         return result
 
@@ -265,18 +300,20 @@ def build(pack, out, directory):
             print(f"{key:016x}  {len(code)} -> {len(result)} bytes  {digest(result)}")
     index = (PACK.pack(b"HENTRY01", 1, 1) +
              ENTRY.pack(GLASS, expected[GLASS][2][4:12], 3, 0, 1, 0) + reads)
+    generated = {"render-steady.pack": bytes(header + payload),
+                 "render-steady-entries.bin": index}
+    require({name: digest(data) for name, data in generated.items()} == RELEASE,
+            "The generated pair differs from the release. Check the SDK version.")
     out.mkdir(parents=True, exist_ok=True)
-    dst = out / "render-steady.pack"
-    sidecar = out / "render-steady-entries.bin"
-    with sidecar.open("xb") as f:
-        f.write(index)
-    with dst.open("xb") as f:
-        f.write(header)
-        f.write(payload)
-    actual = programs(dst, False)
-    require(actual == expected and table(sidecar, actual) == reads, "Read-back failed")
-    print(f"{dst.name}  {digest(dst.read_bytes())}")
-    print(f"{sidecar.name}  {digest(sidecar.read_bytes())}")
+    for name, data in generated.items():
+        with (out / name).open("xb") as f:
+            f.write(data)
+    actual = programs(out / "render-steady.pack", False)
+    require(actual == expected and table(out / "render-steady-entries.bin", actual) == reads,
+            "Read-back failed")
+    for name, expected_digest in RELEASE.items():
+        require(digest((out / name).read_bytes()) == expected_digest, f"Read-back failed for {name}")
+        print(f"{name}  {expected_digest}")
 
 
 def main():

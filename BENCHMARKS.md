@@ -1,4 +1,10 @@
-# WRAITH NR1 road test
+# Frame times
+
+For the 1.0 beta, see the [stationary garage samples](evidence/garage/README.md) and [4K walking rehearsal](evidence/downtown/README.md). They include the recorded intervals, checksums and Python verification tools.
+
+## Earlier WRAITH NR1 road test
+
+These driving measurements predate the stock release. The higher settings shown here belong to that earlier profile.
 
 The question was whether HDR decode work could be reduced while keeping the graphics settings fixed. We retained the shared-tile decoder. The whole-run difference was small enough that another set of drives could change the ordering.
 

@@ -40,3 +40,14 @@
 /overlay/preview-*.png
 .vs/
 .vscode/
+
+# Release sources and reviewed, anonymous frame intervals
+!/renderer/reflections/check_steady.py
+!/renderer/reflections/surfaces.json
+!/renderer/reflections/sunlock.py
+!/renderer/reflections/sun_dry.py
+!/renderer/reflections/sun_glass.py
+!/renderer/reflections/sun_indirect.py
+!/renderer/reflections/sun_paint.py
+!/evidence/garage/frames.csv
+!/evidence/downtown/frames.csv

@@ -2,7 +2,7 @@
 
 For the full setup, use the [daylight build and launch tool](../DAYLIGHT.md). The sections below cover the individual components.
 
-Use the [renderer build](../HUSTLER.md) with its two guide shaders. Keep a copy of your current build and close the game before changing files. These optional components are independent. Start with one change at a time in a separate test installation.
+Use the [renderer build](../HUSTLER.md) with its guide shaders. Keep a copy of your current build and close the game before changing files. These optional components are independent. Start with one change at a time in a separate test installation.
 
 ## Floors and glass
 
@@ -20,19 +20,17 @@ The mask shader now uses 256 noise phases, reducing repetition against the camer
 
 ## Daylight inside buildings
 
-An optional five-program experiment addresses rough, bright reflections reported in daylight that clear up around midnight. It changes the environment contribution when a ray misses or needs fallback lighting, before the floor filter and Ray Reconstruction. It does not change HDR exposure or force nighttime. It can also dim legitimate reflections of bright windows. The camera signal covers the view, so inspect exterior objects seen through open doors.
+Build both corrected files from your own matched inputs. The [complete launcher](../DAYLIGHT.md) builds them together with the room plugin and steady pair. For a separate shader check, run this from the repository root using the same Python environment and Windows SDK.
 
-For each RGB sample, the threshold is the greater of 0.5 and three times the strongest local channel. Below that threshold, the original result passes through. Above it, the transmitted contribution is scaled by the threshold divided by the threshold plus half of the excess. All three channels share a gain. The [room plugin](room/README.md) supplies the indoor and clock weights. The renderer fades the correction to zero outdoors or at night. Ambient energy alone cannot grow without bound at full strength.
+~~~powershell
+python -B renderer/reflections/sunlock.py --pack ../TestHost/bin/render.pack --out ../Daylight
+~~~
 
-Build the updated renderer and room plugin first. Use the same Python environment and SDK described above. Run the [sky builder](sky.py) in a separate output directory.
+The builder uses the original lighting correction, then applies the indirect light, pavement, glass and paint changes. It checks the final 112-program pack and 87-table index before publishing the pair locally. Keep both files together. Running sky.py alone produces an intermediate result.
 
-```powershell
-.\.venv\Scripts\python.exe sky.py --pack .\input\render.pack --out .\daylight
-```
+The FSR path uses surface color, specular color and roughness to identify colored finishes under cover. Where the signals agree, the shader limits the neutral layer that can wash out paint. The main color channel and warm highlights remain visible. This is a material correction applied before FSR. It does not force the nighttime exposure curve during the day. The [garage test](../../evidence/garage/README.md) describes the two views and timing method.
 
-Copy the generated render-corrected.pack beside render.pack in an isolated renderer directory. Keep any existing custom pack backed up. This version needs no companion index. Leave the steady pack in place. To compare, set LARP_PC_RENDER_CORRECTED to 0 for a game-only restart. Return to the same room at the same hour with the same camera, weather and exposure. Check a daytime view first, then a midnight control.
-
-All five programs passed pipeline creation on a local RTX 4070 Ti. A software test of the lighting equation exercised 419,900 cases, including inactive views, transitions and extreme brightness. These checks establish compatibility and numerical behavior. They cannot establish a visual fix across interiors or a performance gain.
+The following sections describe the separate Ray Reconstruction path and earlier component tests.
 
 ## Input to Ray Reconstruction
 
@@ -58,7 +56,4 @@ The active shader reuses the guide dispatch and writes a separate RGBA16F scene 
 
 ## Validation and rollback
 
-The two steady programs passed SDK validation and compute pipeline creation on an RTX 4070 Ti. The production guide shader passed software D3D12 tests of depth edges, dark coverage, highlight support, odd sizes and chrome. These checks do not establish an FPS gain or guarantee correct reflections in every scene. Compare a fixed camera and a moving camera at the same exposure. For performance, run without captures and compare real frame times separately from displayed FPS.
-
-To revert, exit the game and restore the previous renderer, room plugin and three sidecar files. These are render-steady.pack, render-steady-entries.bin and render-corrected.pack. Remove only update files that had no predecessor. Return to your usual launcher and clear any of the four reflection overrides you added manually. Keep the original pack and index intact. Do not publish generated shaders, local captures, save data or SDK files.
-
+Check for a rising active count with no errors in daytime under cover, then repeat at midnight. Check the room plugin when the signal is missing. A mod-free run omits that plugin. For a full rollback, restore all six backed-up files together as described in the [gameplay guide](../DAYLIGHT.md).

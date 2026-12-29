@@ -1,0 +1,31 @@
+name: Publish WRAITH NR1 1.0 Beta 1
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/nr1-beta-1.yml']
+
+permissions: {}
+
+jobs:
+  prerelease:
+    # This release can run only on the transition from the previous public revision.
+    if: github.repository == 'demoderrrrrrrrrrby/WRAITH-NR1' && github.event.before == '6860a2716a8e770dea0ec1160557407b3ea4e15d'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the verified source revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh release create v1.0.0-beta.1 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title 'WRAITH NR1 1.0 Beta 1' --notes-file - <<'NOTES'
+          This source beta updates daylight reflections on painted surfaces and fixes weather changing during scripted lighting comparisons. It includes a stock gameplay launcher, 18 shader builds and offline frame-time checks.
+
+          On an RTX 4070 Ti with FSR Quality and zero generated frames, the stationary ultrawide garage close-up averaged **70.33 FPS** and repeated at **69.80 FPS**. The separate 4K downtown walk averaged **38.46 FPS** with a **30.09 FPS 1% low** over 320.913 seconds. The walk used the Series X preset, ray tracing and no mods. Both tests are local. No PortWatch score is claimed.
+
+          [Build and run](https://github.com/demoderrrrrrrrrrby/WRAITH-NR1/blob/v1.0.0-beta.1/renderer/DAYLIGHT.md) · [Garage data](https://github.com/demoderrrrrrrrrrby/WRAITH-NR1/tree/v1.0.0-beta.1/evidence/garage) · [Downtown data](https://github.com/demoderrrrrrrrrrby/WRAITH-NR1/tree/v1.0.0-beta.1/evidence/downtown)
+
+          Based on CoinTosser's HUSTLER Native 18. Supply your own compatible installation, SDKs and shader inputs. This download contains source and measurement data only.
+          NOTES
